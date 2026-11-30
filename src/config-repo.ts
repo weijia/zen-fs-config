@@ -4225,7 +4225,7 @@ export class ConfigRepo implements IConfigRepo {
     type: string,
     options: Record<string, unknown>,
     description?: string,
-    meta?: { accountBackendId?: string; credentialMode?: 'inline' | 'config' },
+    meta?: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config' },
   ): Promise<AppDataGroup> {
     this.assertNotDisposed();
     assertValidBackendId(backendId);
@@ -4244,14 +4244,17 @@ export class ConfigRepo implements IConfigRepo {
 
     // Validate the new parameters before disposing the existing pair.
     // 声明值（落盘）与解析值（建实例）分开：config 模式只落位置字段。
-    const candidate = this.prepareAppDataBackendDescriptor({
+    // `meta.accountBackendId === null` 表示显式清掉引用（转回 inline）。
+    const base: AppDataBackendDescriptor = {
       ...declared[index],
       type,
       options,
       description: description ?? declared[index].description,
-      ...(meta?.accountBackendId !== undefined ? { accountBackendId: meta.accountBackendId } : {}),
-      ...(meta?.credentialMode !== undefined ? { credentialMode: meta.credentialMode } : {}),
-    });
+    };
+    if (meta?.accountBackendId === null) delete base.accountBackendId;
+    else if (meta?.accountBackendId !== undefined) base.accountBackendId = meta.accountBackendId;
+    if (meta?.credentialMode !== undefined) base.credentialMode = meta.credentialMode;
+    const candidate = this.prepareAppDataBackendDescriptor(base);
     const mergedOptions = await this.resolveAppDataBackendOptions(candidate);
     const probe = await createBackend({ type, options: mergedOptions });
     // 顺手用这个实例做远端归属探测（不额外建连接）：同一个远端目录不能换给
@@ -4327,8 +4330,76 @@ export class ConfigRepo implements IConfigRepo {
     }
   }
 
-  async getConfigSyncGroupDescriptor(): Promise<ConfigSyncGroupDescriptor | null> {
+  /**
+   * 显式在两种凭证来源之间转换一个数据组后端。
+   *
+   * - `target: 'config'`：剥离自身账号字段，改为引用配置同步组账号（落盘不含凭据）。
+   * - `target: 'inline'`：把当前解析出的账号**写入自身 options**（显式迁移，
+   *   凭据从此随描述符落盘），并清掉 `accountBackendId`。
+   *
+   * 两个方向都用 replace 重建同步对（不迁移远端数据，语义与改参数相同）。
+   */
+  async convertAppDataBackendCredentialMode(
+    groupId: string,
+    backendId: string,
+    target: 'config' | 'inline',
+    options: { accountBackendId?: string } = {},
+  ): Promise<AppDataGroup> {
     this.assertNotDisposed();
+    const descriptor = await this.readAppDataGroupDescriptor(groupId);
+    if (!descriptor) {
+      throw new Error(`App data group "${groupId}" not found`);
+    }
+    const live = this.appDataGroups.get(groupId);
+    const declared = live?.listDeclaredBackends()
+      ?? await this.resolveAppDataGroupBackends(groupId, descriptor);
+    const current = declared.find((b) => b.id === backendId);
+    if (!current) {
+      throw new Error(`Backend "${backendId}" not found in data group "${groupId}"`);
+    }
+
+    if (target === 'config') {
+      const accountBackendId = options.accountBackendId?.trim();
+      if (!accountBackendId) {
+        throw new Error('转成引用模式（credentialMode=config）必须指定 accountBackendId');
+      }
+      if (current.credentialMode === 'config' && current.accountBackendId === accountBackendId) {
+        return this.getAppDataGroupOrThrow(groupId);
+      }
+      const locationOnly = stripAccountFields(current.type, current.options);
+      return this.replaceAppDataGroupBackend(
+        groupId,
+        backendId,
+        current.type,
+        locationOnly,
+        current.description,
+        { credentialMode: 'config', accountBackendId },
+      );
+    }
+
+    if (current.credentialMode !== 'config') {
+      return this.getAppDataGroupOrThrow(groupId);
+    }
+    // 转回 inline 前必须先能解析出账号，否则写进去的是空值。
+    const resolved = await this.resolveAppDataBackendOptions(current);
+    return this.replaceAppDataGroupBackend(
+      groupId,
+      backendId,
+      current.type,
+      resolved,
+      current.description,
+      { credentialMode: 'inline', accountBackendId: null },
+    );
+  }
+
+  /** 取一个已加载的数据组；没有则报错（转换入口用）。 */
+  private async getAppDataGroupOrThrow(groupId: string): Promise<AppDataGroup> {
+    const existing = this.appDataGroups.get(groupId);
+    if (existing) return existing;
+    return this.getAppDataGroup(groupId);
+  }
+
+  async getConfigSyncGroupDescriptor(): Promise<ConfigSyncGroupDescriptor | null> {    this.assertNotDisposed();
     for (const path of [CONFIG_SYNC_GROUP_FILE, LEGACY_CONFIG_SYNC_GROUP_FILE]) {
       try {
         const raw = await this.cachedFS.readFile(path);

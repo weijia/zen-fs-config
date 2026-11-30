@@ -255,19 +255,30 @@ A config-sync group can reference data-sync groups on behalf of specific apps. E
     {
       "id": "gitee-data",
       "type": "Gitee",
-      "options": { "token": "...", "owner": "...", "repo": "my-app-data", "branch": "main" },
+      "options": { "repo": "my-app-data", "branch": "main" },
       "accountBackendId": "gitee-prod",
-      "description": "App data on Gitee (reuses gitee-prod account)"
+      "credentialMode": "config",
+      "description": "App data on Gitee (resolves gitee-prod account at connect time)"
     }
   ]
 }
 ```
 
-### Account Reuse
+### Credential Source Modes
 
-The `accountBackendId` field (optional) references a config-sync backend whose account fields (e.g., `token`, `owner`, `baseUrl` for Gitee/GitHub) are reused. When present, the data-sync backend's `options` only need to specify the **storage location** fields (e.g., `repo`, `branch`); account fields are merged in from the referenced config-sync backend at creation time.
+`accountBackendId` (optional) references a config-sync backend that holds the account fields (e.g. `token`, `owner`, `baseUrl` for Gitee/GitHub). `credentialMode` determines how those fields are used:
 
-When `accountBackendId` is absent or null, the data-sync backend must provide a complete set of options (including credentials).
+| `credentialMode` | Persisted `options` | Behavior |
+|---|---|---|
+| `inline` (default / absent) | Storage location + a **copy** of account fields | Legacy "account reuse": account fields are merged from the referenced config backend **once**, at creation time, and written into the descriptor. Later account changes in the config group do NOT affect this backend. |
+| `config` | Storage location only — **no account fields on disk** | "Credential reference": the descriptor stores only `accountBackendId`; on every connect the account fields are resolved fresh from `.meta/backends/{accountBackendId}.json` in the config-sync group. The account backend must exist, must have the same `type`, and must contain every account field marked `required` by backend metadata. Resolved values are in-memory only and are never written back. |
+
+Rules that apply to both modes:
+
+- `accountBackendId` absent/null → the backend must carry a complete option set (including credentials); this is the plain standalone backend.
+- Identity dedup keys include the reference dimension: `config` mode keys a backend by `backendDedupKey + ref({accountBackendId})`, so two data backends pointing at the same remote with different referenced accounts are not collapsed into one.
+- Conversion between modes is explicit and lossless in the `config → inline` direction: `convertAppDataBackendCredentialMode(groupId, backendId, 'config' | 'inline', { accountBackendId? })`. Converting to `inline` first resolves the account (fail-closed if unresolvable) and writes it back into `options`; converting to `config` strips account fields from `options` and keeps the reference.
+- `config` mode is fail-closed: if the referenced config backend or a required account field is missing/incompatible, backend creation throws rather than silently falling back to a credential-less connection. Error messages never include credential values.
 
 The `accountFields` metadata for each backend type (registered via `BackendMetadata.accountFields`) determines which fields are "account" vs "storage location":
 

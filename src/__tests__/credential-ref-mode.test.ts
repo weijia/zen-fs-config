@@ -124,4 +124,31 @@ describe('credentialMode: config（数据组后端引用配置组账号）', () 
     expect(group.listDeclaredBackends().map((b) => b.id).sort()).toEqual(['d-a', 'd-b']);
     await repo.dispose();
   });
+
+  it('显式转换：inline → config 后落盘无凭据，config → inline 后凭据落盘', async () => {
+    const repo = await createConfigRepo('test-cred-app5', { nodeId: 'test-node' });
+    await repo.addBackend('acct-1', 'TestCredBackend', { ...ACCOUNT });
+    let group = await repo.createAppDataGroup('g5', [
+      { id: 'd5', type: 'TestCredBackend', options: { ...ACCOUNT, repo: 'notes-d5' } },
+    ]);
+    expect((await repo.getBackends())?.backends.find((b) => b.id === 'acct-1')).toBeTruthy();
+
+    group = await repo.convertAppDataBackendCredentialMode('g5', 'd5', 'config', {
+      accountBackendId: 'acct-1',
+    });
+    const declared = group.listDeclaredBackends().find((b) => b.id === 'd5')!;
+    expect(declared.credentialMode).toBe('config');
+    expect(declared.accountBackendId).toBe('acct-1');
+    expect(Object.keys(declared.options)).not.toContain('token');
+    expect(declared.options.repo).toBe('notes-d5');
+
+    group = await repo.convertAppDataBackendCredentialMode('g5', 'd5', 'inline');
+    const back = group.listDeclaredBackends().find((b) => b.id === 'd5')!;
+    expect(back.credentialMode).toBe('inline');
+    expect(back.accountBackendId).toBeUndefined();
+    expect(back.options.token).toBe(ACCOUNT.token);
+    expect(back.options.owner).toBe(ACCOUNT.owner);
+
+    await repo.dispose();
+  });
 });

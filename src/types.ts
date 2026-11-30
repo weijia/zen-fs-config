@@ -1072,6 +1072,18 @@ export interface IConfigRepo {
   ): Promise<AppDataGroup>;
 
   /**
+   * 显式转换一个数据组后端的凭证来源：
+   * - `'config'`：剥离自身账号字段，改为引用配置同步组账号（必须给 accountBackendId）。
+   * - `'inline'`：把当前解析出的账号写入自身 options 并清掉引用（凭据从此落盘）。
+   */
+  convertAppDataBackendCredentialMode(
+    groupId: string,
+    backendId: string,
+    target: 'config' | 'inline',
+    options?: { accountBackendId?: string },
+  ): Promise<AppDataGroup>;
+
+  /**
    * 规范化一个数据组后端描述符：`credentialMode: 'config'` 时剥离账号字段，
    * 保证落盘的描述符里没有凭据。
    */
