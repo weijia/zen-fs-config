@@ -101,6 +101,13 @@ export interface BackendMetadata {
    * different-credential backends should be treated as distinct.
    */
   identityFields?: string[];
+  /**
+   * Which data-flow modes this backend type supports as a DATA-sync replica.
+   * `rw` (bidirectional) is always implied; list `ro` explicitly only when the
+   * backend can be used as a pull-only mirror (i.e. it supports scoped read
+   * tokens and does not require writing group identity).
+   */
+  accessModes?: Array<'rw' | 'ro'>;
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +179,12 @@ export function listBackends(): string[] {
 /** Get metadata for a specific backend type. Returns undefined if not registered or no metadata. */
 export function getBackendMetadata(type: string): BackendMetadata | undefined {
   return metadataRegistry.get(type);
+}
+
+/** Whether a backend type can be used in the given data-flow mode. */
+export function backendSupportsAccessMode(type: string, mode: 'rw' | 'ro'): boolean {
+  if (mode === 'rw') return true;
+  return metadataRegistry.get(type)?.accessModes?.includes('ro') ?? false;
 }
 
 /** List all backend types that have registered metadata. Used for dynamic form generation. */
@@ -737,6 +750,9 @@ registerBackend('RemoteStorage', async (options) => {
   // cacheFile, preciseMtime, headers, timeout) is intentionally excluded so two
   // connections to the same endpoint with different tuning are deduplicated.
   identityFields: ['href', 'token', 'basePath'],
+  // RemoteStorage scope tokens can be `r` (e.g. `/app_data/:r`), which makes
+  // pull-only mirroring safe: the token physically cannot write.
+  accessModes: ['rw', 'ro'],
 });
 
 registerBackend('WebDAV', async (options) => {

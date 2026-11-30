@@ -310,6 +310,19 @@ export interface AppDataBackendDescriptor {
    * Missing field = `inline`, so old files keep working unchanged.
    */
   credentialMode?: 'inline' | 'config';
+  /**
+   * 数据流方向。
+   *
+   * - `rw`（缺省，旧行为）：双向同步，本地写入会推送到该后端。
+   * - `ro`：**只读镜像**。该后端只作为数据来源（pull-only）：远端有而本地
+   *   没有/较新的文件会被拉下来，本地新增或修改的文件不会推上去；本地多出来
+   *   的文件也不会被删除（避免误删本地数据）。
+   *
+   * 只读后端必须在远端已经存在本组的 `.meta/group.json`（身份一致），
+   * 因为 `ro` 永远不会认领/改写远端身份。仅 `backendTypeSupportsReadOnly()`
+   * 为真的类型（目前是 RemoteStorage）允许设置。
+   */
+  accessMode?: 'rw' | 'ro';
   description?: string;
   /**
    * Optional creation timestamp (ms). Used when deduplicating backends that
@@ -329,6 +342,8 @@ export interface BackendCredentialRef {
   accountBackendId?: string;
   /** 凭证来源模式，缺省 `inline`。 */
   credentialMode?: 'inline' | 'config';
+  /** 数据流方向，缺省 `rw`；`ro` 为只读镜像（pull-only）。 */
+  accessMode?: 'rw' | 'ro';
 }
 
 /**

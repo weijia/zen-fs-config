@@ -46,7 +46,7 @@ import { createSerializerChain, configKeyToFilePath } from './serializer';
 import { createChrootFS } from './context-fs';
 import type { PathAwareSerializer } from './serializer';
 import { backendToSyncableFS } from './adapters';
-import { createBackend, mergeAccountFields, stripAccountFields, getAccountFields, getBackendMetadata, type BackendInstance } from './backend-registry';
+import { backendSupportsAccessMode, createBackend, mergeAccountFields, stripAccountFields, getAccountFields, getBackendMetadata, type BackendInstance } from './backend-registry';
 import { resolveLocalPrimary, localPrimaryType } from './folder-backend';
 import {
   LocalStorageUnavailableError,
@@ -3812,6 +3812,11 @@ export class ConfigRepo implements IConfigRepo {
    *   as-is; an optional `accountBackendId` still merges MISSING account fields.
    */
   async resolveAppDataBackendOptions(desc: AppDataBackendDescriptor): Promise<Record<string, unknown>> {
+    if (desc.accessMode === 'ro' && !backendSupportsAccessMode(desc.type, 'ro')) {
+      throw new Error(
+        `数据后端「${desc.id}」类型 ${desc.type} 不支持只读模式（accessMode=ro）`,
+      );
+    }
     if (desc.credentialMode === 'config') {
       return this.resolveConfigAccountOptions(desc);
     }
@@ -4225,7 +4230,7 @@ export class ConfigRepo implements IConfigRepo {
     type: string,
     options: Record<string, unknown>,
     description?: string,
-    meta?: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config' },
+    meta?: { accountBackendId?: string | null; credentialMode?: 'inline' | 'config'; accessMode?: 'rw' | 'ro' },
   ): Promise<AppDataGroup> {
     this.assertNotDisposed();
     assertValidBackendId(backendId);
@@ -4254,6 +4259,10 @@ export class ConfigRepo implements IConfigRepo {
     if (meta?.accountBackendId === null) delete base.accountBackendId;
     else if (meta?.accountBackendId !== undefined) base.accountBackendId = meta.accountBackendId;
     if (meta?.credentialMode !== undefined) base.credentialMode = meta.credentialMode;
+    if (meta?.accessMode !== undefined) {
+      if (meta.accessMode === 'rw') delete base.accessMode;
+      else base.accessMode = meta.accessMode;
+    }
     const candidate = this.prepareAppDataBackendDescriptor(base);
     const mergedOptions = await this.resolveAppDataBackendOptions(candidate);
     const probe = await createBackend({ type, options: mergedOptions });
@@ -4756,6 +4765,16 @@ class AppDataGroupImpl implements AppDataGroup {
   private static readonly PERMANENT_SYNC_EXCLUSIONS = [...CONFIG_ONLY_PREFIXES, GROUP_DESCRIPTOR_FILE];
   private readonly tombstoneExcludePrefixes: string[] = [...AppDataGroupImpl.PERMANENT_SYNC_EXCLUSIONS];
   private readonly syncFilter: SyncFilter = { excludePrefixes: this.tombstoneExcludePrefixes };
+  /**
+   * 只读镜像对专用过滤器：额外把整个 `.meta/` 排除。只读后端不参与墓碑
+   * 确认、版本记录与后端清单的写回，这些元数据不应从它拉下来覆盖本地。
+   */
+  private readonly readOnlyExcludePrefixes: string[] = [
+    ...AppDataGroupImpl.PERMANENT_SYNC_EXCLUSIONS,
+    META_DIR,
+    `${META_DIR}/`,
+  ];
+  private readonly readOnlySyncFilter: SyncFilter = { excludePrefixes: this.readOnlyExcludePrefixes };
   /** 上次从数据后端预取墓碑的时间戳（节流用，见 prefetchRemoteTombstones）。 */
   private lastTombstonePrefetchAt = 0;
 
@@ -4829,15 +4848,22 @@ class AppDataGroupImpl implements AppDataGroup {
     return `local:${this.groupId}`;
   }
 
-  /** All backend ids that must confirm a tombstone before GC. */
+  /** All backend ids that must confirm a tombstone before GC. Read-only mirrors never confirm. */
   private allBackendIds(): string[] {
-    return [this.localBackendId, ...this.dataBackends.keys()];
+    return [
+      this.localBackendId,
+      ...Array.from(this.dataBackends.entries())
+        .filter(([, b]) => b.desc.accessMode !== 'ro')
+        .map(([id]) => id),
+    ];
   }
 
   private tombstoneTargets(): { id: string; fs: any }[] {
     return [
       { id: this.localBackendId, fs: this.localFS },
-      ...Array.from(this.dataBackends.entries()).map(([id, b]) => ({ id, fs: b.instance })),
+      ...Array.from(this.dataBackends.entries())
+        .filter(([, b]) => b.desc.accessMode !== 'ro')
+        .map(([id, b]) => ({ id, fs: b.instance })),
     ];
   }
 
@@ -5001,6 +5027,7 @@ class AppDataGroupImpl implements AppDataGroup {
     backendId: string,
     prefetched?: GroupDescriptor | null,
     readError?: string,
+    readOnly = false,
   ): Promise<'match' | 'claimed' | 'conflict'> {
     if (readError) {
       const reason = `远端 group.json 读不到：${readError}`;
@@ -5017,6 +5044,75 @@ class AppDataGroupImpl implements AppDataGroup {
         error: readError,
       });
       return 'conflict';
+    }
+    // 只读镜像后端：绝不允许认领 / alias / 改写远端身份。远端必须已经存在
+    // 与本组一致的 group.json，否则直接判定冲突（而不是尝试写一个一定会被
+    // 403 拒绝的认领）。
+    if (readOnly) {
+      const remote = prefetched ?? null;
+      if (!remote) {
+        const reason = '只读后端远端没有本组 group.json（只读模式不会认领远端）';
+        this.skippedBackends.set(backendId, reason);
+        this.backendConflicts.set(backendId, {
+          backendId,
+          reason,
+          conflict: 'unreadable',
+          remote: null,
+          local: { kind: 'data', id: this.groupId, instanceId: this.instanceId },
+          canAdoptRemoteInstance: false,
+          canRewriteRemoteIdentity: false,
+          unreadable: true,
+        });
+        return 'conflict';
+      }
+      if (remote.kind !== 'data' || remote.id !== this.groupId) {
+        const reason = `只读后端远端属于另一个组（kind=${remote.kind} id=${remote.id}）`;
+        this.skippedBackends.set(backendId, reason);
+        this.backendConflicts.set(backendId, {
+          backendId,
+          reason,
+          conflict: remote.kind !== 'data' ? 'kind-mismatch' : 'id-mismatch',
+          remote,
+          local: { kind: 'data', id: this.groupId, instanceId: this.instanceId },
+          canAdoptRemoteInstance: false,
+          canRewriteRemoteIdentity: false,
+          canJoinSharedRoot: false,
+        });
+        return 'conflict';
+      }
+      if (!isValidGroupInstanceId(remote.instanceId)) {
+        const reason = '只读后端远端 group.json 没有实例身份（只读模式无法认领）';
+        this.skippedBackends.set(backendId, reason);
+        this.backendConflicts.set(backendId, {
+          backendId,
+          reason,
+          conflict: 'instance-mismatch',
+          remote,
+          local: { kind: 'data', id: this.groupId, instanceId: this.instanceId },
+          canAdoptRemoteInstance: false,
+          canRewriteRemoteIdentity: false,
+          canJoinSharedRoot: false,
+        });
+        return 'conflict';
+      }
+      if (this.instanceId && remote.instanceId !== this.instanceId) {
+        const reason = '只读后端远端的实例身份与本组不一致（只读模式不改写远端）';
+        this.skippedBackends.set(backendId, reason);
+        this.backendConflicts.set(backendId, {
+          backendId,
+          reason,
+          conflict: 'instance-mismatch',
+          remote,
+          local: { kind: 'data', id: this.groupId, instanceId: this.instanceId },
+          canAdoptRemoteInstance: true,
+          canRewriteRemoteIdentity: false,
+          canJoinSharedRoot: false,
+        });
+        return 'conflict';
+      }
+      this.skippedBackends.delete(backendId);
+      this.backendConflicts.delete(backendId);
+      return 'match';
     }
     if (!this.instanceId) {
       this.skippedBackends.set(backendId, '本组尚未分配 instanceId，已跳过该后端');
@@ -5222,6 +5318,10 @@ class AppDataGroupImpl implements AppDataGroup {
 
     if (options.rewriteRoots) {
       for (const desc of this._backends ?? []) {
+        if (desc.accessMode === 'ro') {
+          roots.push({ backendId: desc.id, ok: false, reason: '只读镜像后端不改写远端身份' });
+          continue;
+        }
         let inst: any;
         try {
           // config 模式的账号在连接时现取（声明里没有凭据）。
@@ -5542,6 +5642,63 @@ class AppDataGroupImpl implements AppDataGroup {
    * 后台远端阶段：建实例（并发 + 逐项超时）→ 定身份 → 写 group.json → 建同步对 →
    * 首同步 → watch。内部兜住所有错误（失败落 backendStates），不会 reject。
    */
+  /**
+   * 为一个数据后端建同步对。
+   *
+   * `accessMode: 'ro'` 时方向反过来：远端作为 source、本地作为 target，
+   * 走 OneWay。target 的 `unlink` 被包成 no-op —— 本地多出来、远端没有的
+   * 文件一律不删（只读镜像不替用户删本地数据），远端删除也不会传播到本地
+   * （远端删除由墓碑预取那一套单独处理）。
+   */
+  private addDataPair(
+    desc: AppDataBackendDescriptor,
+    instance: any,
+    localSyncable: SyncableFS,
+    syncable: SyncableFS,
+  ): { pairId: string; syncable: SyncableFS } {
+    const readOnly = desc.accessMode === 'ro';
+    if (readOnly) {
+      if (!backendSupportsAccessMode(desc.type, 'ro')) {
+        throw new Error(`后端类型 ${desc.type} 不支持只读模式（accessMode=ro）`);
+      }
+      // 用原型继承而不是对象展开：SyncableFS 的方法/能力可能挂在原型上
+      // （非 own 属性），展开会丢掉 readdir/stat/createSnapshot。
+      const target: SyncableFS = Object.create(localSyncable);
+      target.unlink = async () => { /* 只读镜像：不删本地文件 */ };
+      const pair = this.syncEngine.addPair(syncable, target, {
+        direction: SyncDirection.OneWay,
+        conflictStrategy: 'source-wins' as any,
+        pollIntervalMs: this._pollIntervalMs,
+        filter: this.readOnlySyncFilter,
+        // 只读对不跑墓碑写流程（既不确认、也不写远端墓碑）。
+        preSyncHook: async () => {},
+        postSyncHook: async () => {},
+      }, '/');
+      log.log(
+        `[AppDataGroup:${this.groupId}] read-only mirror ${desc.id} (${desc.type}) connected, pair=${pair.pairId}`,
+      );
+      return { pairId: pair.pairId, syncable };
+    }
+
+    const pair = this.syncEngine.addPair(localSyncable, syncable, {
+      direction: SyncDirection.BiDirectional,
+      conflictStrategy: 'source-wins' as any,
+      pollIntervalMs: this._pollIntervalMs,
+      // `.meta/` is intentionally NOT excluded: tombstones, versions and
+      // conflicts must sync, otherwise deletions resurrect on other devices.
+      // 但要排除"当前墓碑指向的路径"（与配置组同一张表，实时生效）。
+      filter: this.syncFilter,
+      preSyncHook: async () => {
+        await this.runTombstonePass('preSync');
+      },
+      postSyncHook: async () => {
+        await this.runTombstonePass('postSync');
+        await this.confirmTombstones();
+      },
+    }, '/');
+    return { pairId: pair.pairId, syncable };
+  }
+
   private async runRemoteSetup(): Promise<void> {
     const localSyncable = this.localSyncable;
     if (this.disposed || !localSyncable) return;
@@ -5615,34 +5772,16 @@ class AppDataGroupImpl implements AppDataGroup {
       const instance = item.instance;
       try {
         // 同步边界：这个远端根属于另一个同步组 → 跳过，不建同步对。
-        const owned = await this.checkBackendOwnership(instance, desc.id, item.remote, item.readError);
+        const owned = await this.checkBackendOwnership(
+          instance, desc.id, item.remote, item.readError, desc.accessMode === 'ro',
+        );
         if (owned === 'conflict') {
           try { await instance.dispose?.(); } catch { /* best effort */ }
           continue;
         }
 
         const syncable = backendToSyncableFS(instance, `${desc.type}(${desc.id})`);
-        const pair = this.syncEngine.addPair(
-          localSyncable,
-          syncable,
-          {
-            direction: SyncDirection.BiDirectional,
-            conflictStrategy: 'source-wins' as any,
-            pollIntervalMs: this._pollIntervalMs,
-            // `.meta/` is intentionally NOT excluded: tombstones, versions and
-            // conflicts must sync, otherwise deletions resurrect on other devices.
-            // 但要排除"当前墓碑指向的路径"（与配置组同一张表，实时生效）。
-            filter: this.syncFilter,
-            preSyncHook: async () => {
-              await this.runTombstonePass('preSync');
-            },
-            postSyncHook: async () => {
-              await this.runTombstonePass('postSync');
-              await this.confirmTombstones();
-            },
-          },
-          '/',
-        );
+        const pair = this.addDataPair(desc, instance, localSyncable, syncable);
         this.dataBackends.set(desc.id, { instance, syncable, pairId: pair.pairId, desc });
         this.backendStates.set(desc.id, { backendId: desc.id, pairId: pair.pairId });
 
@@ -5888,9 +6027,11 @@ class AppDataGroupImpl implements AppDataGroup {
    */
   private refreshSyncExclusions(tombstones: TombstoneMeta[]): void {
     this.tombstoneExcludePrefixes.length = AppDataGroupImpl.PERMANENT_SYNC_EXCLUSIONS.length;
+    this.readOnlyExcludePrefixes.length = AppDataGroupImpl.PERMANENT_SYNC_EXCLUSIONS.length + 2;
     for (const tombstone of tombstones) {
       if (!tombstone.path) continue;
       this.tombstoneExcludePrefixes.push(tombstone.path, `${tombstone.path}/`);
+      this.readOnlyExcludePrefixes.push(tombstone.path, `${tombstone.path}/`);
     }
   }
 
@@ -6101,7 +6242,7 @@ class AppDataGroupImpl implements AppDataGroup {
     type: string,
     options: Record<string, unknown>,
     description?: string,
-    meta?: { accountBackendId?: string; credentialMode?: 'inline' | 'config' },
+    meta?: { accountBackendId?: string; credentialMode?: 'inline' | 'config'; accessMode?: 'rw' | 'ro' },
   ): Promise<void> {
     if (this.disposed) throw new Error('DataSyncGroup has been disposed');
     // 后台建对可能与 addBackend 竞争：等它先完成，避免同一后端建出两个 pair。
@@ -6120,6 +6261,7 @@ class AppDataGroupImpl implements AppDataGroup {
       description,
       ...(meta?.accountBackendId !== undefined ? { accountBackendId: meta.accountBackendId } : {}),
       ...(meta?.credentialMode !== undefined ? { credentialMode: meta.credentialMode } : {}),
+      ...(meta?.accessMode !== undefined ? { accessMode: meta.accessMode } : {}),
     });
     const runtimeOptions = await this.parent.resolveAppDataBackendOptions(declared);
     const instance = await createBackend({ type, options: runtimeOptions });
@@ -6127,7 +6269,7 @@ class AppDataGroupImpl implements AppDataGroup {
     // 第一次加后端才定身份：先看本地描述符，再看这个根是否已有身份（老组的随机值
     // 必须沿用），都没有才按 appId+groupId 派生。定完先绑根，冲突就不建对。
     await this.ensureIdentityForNewBackend(instance);
-    const owned = await this.checkBackendOwnership(instance, id);
+    const owned = await this.checkBackendOwnership(instance, id, undefined, undefined, declared.accessMode === 'ro');
     if (owned === 'conflict') {
       const info = this.backendConflicts.get(id);
       if (info?.canJoinSharedRoot) {
@@ -6167,24 +6309,7 @@ class AppDataGroupImpl implements AppDataGroup {
     const syncable = backendToSyncableFS(instance, `${type}(${id})`);
 
     const localSyncable = backendToSyncableFS(this.localFS, `local(${this.groupId})`);
-    const pair = this.syncEngine.addPair(
-      localSyncable,
-      syncable,
-      {
-        direction: SyncDirection.BiDirectional,
-        conflictStrategy: 'source-wins' as any,
-        pollIntervalMs: this._pollIntervalMs,
-        filter: this.syncFilter,
-        preSyncHook: async () => {
-          await this.runTombstonePass('preSync');
-        },
-        postSyncHook: async () => {
-          await this.runTombstonePass('postSync');
-          await this.confirmTombstones();
-        },
-      },
-      '/',
-    );
+    const pair = this.addDataPair(declared, instance, localSyncable, syncable);
 
     const desc: AppDataBackendDescriptor = { ...declared, createdAt: Date.now() };
     this.dataBackends.set(id, { instance, syncable, pairId: pair.pairId, desc });

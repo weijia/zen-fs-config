@@ -13,7 +13,7 @@
  */
 import { connect } from './connect';
 import { LOCAL_IDB_BACKEND_ID } from './config-repo';
-import { hasBackend, getBackendMetadata } from './backend-registry';
+import { hasBackend, getBackendMetadata, backendSupportsAccessMode } from './backend-registry';
 import { assertValidBackendId } from './group-meta';
 import type {
   AppDataBackendDescriptor,
@@ -42,6 +42,16 @@ export interface DataBackendInput {
   credentialMode?: 'inline' | 'config';
   /** Config-sync backend id that owns the account (required when mode='config'). */
   accountBackendId?: string;
+  /**
+   * Data-flow mode.
+   * - omitted / `'rw'`: bidirectional replica (local writes are pushed).
+   * - `'ro'`: pull-only mirror. The remote must already carry this group's
+   *   `.meta/group.json`; nothing is ever written to it, and local files that
+   *   the remote does not have are NOT deleted.
+   * Only backend types whose metadata declares `accessModes: ['rw','ro']`
+   * (currently RemoteStorage) accept `'ro'`.
+   */
+  accessMode?: 'rw' | 'ro';
 }
 
 export interface AddBackendResult {
@@ -525,9 +535,13 @@ class DataGroupImpl implements DataGroup {
     const credential = {
       ...(input.credentialMode !== undefined ? { credentialMode: input.credentialMode } : {}),
       ...(input.accountBackendId !== undefined ? { accountBackendId: input.accountBackendId } : {}),
+      ...(input.accessMode !== undefined ? { accessMode: input.accessMode } : {}),
     };
     if (credential.credentialMode === 'config' && !credential.accountBackendId) {
       throw new InvalidBackendError('accountBackendId is required when credentialMode is "config"');
+    }
+    if (input.accessMode === 'ro' && !backendSupportsAccessMode(type, 'ro')) {
+      throw new InvalidBackendError(`backend type "${type}" does not support accessMode "ro"`);
     }
 
     // 端点判定用「实际连接参数」而不是磁盘上的声明值：config 模式的声明里
@@ -558,6 +572,7 @@ class DataGroupImpl implements DataGroup {
     if (
       sameEndpoint
       && (input.credentialMode !== 'config' || sameEndpoint.accountBackendId === input.accountBackendId)
+      && ((input.accessMode ?? 'rw') === (sameEndpoint.accessMode ?? 'rw'))
     ) {
       return { backendId: sameEndpoint.id, addedBackend: false };
     }

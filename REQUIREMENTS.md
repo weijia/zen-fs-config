@@ -152,6 +152,12 @@
   - `config`：描述符**永不保存账户字段**（`.meta/backends/{id}.json`、引导副本、`listDeclaredBackends()` 均经 `stripAccountFields()` 剥离）；每次建实例时由 `resolveAppDataBackendOptions()` 从配置同步组 `.meta/backends/{accountBackendId}.json` 现取，**源覆盖本地**，结果只留在内存、不回写。源缺失先重读一次再 fail-closed；类型必须一致；必填字段为空即报错（错误信息只含 backend id 与字段名，不含凭据值）。
   - 去重键：`backendDedupKey` 对 `config` 模式附加 `ref({accountBackendId})` 维度 —— Gitee/GitHub 的 `owner` 同属 accountFields 与 identityFields，剥离后会丢失身份维度，不加该维度会把「同 repo 不同账号」误合并。
   - 六个建实例入口（`createAppDataGroup`、`replaceAppDataGroupBackend`、`AppDataGroupImpl.runRemoteSetup/addBackend`、`resolveBackendConflict`、`rewriteRoots`、`api-v2 DataGroup.addBackend`）统一走该解析入口；`addBackend` 以「解析后的连接参数」判重。
+- FR8.5（只读镜像）：`AppDataBackendDescriptor.accessMode` 取 `'rw'`（缺省）或 `'ro'`，v1 仅 RemoteStorage（metadata `accessModes: ['rw','ro']`）允许。
+  - 建对方向为 `remote → local` 的 OneWay；本地 target 的 `unlink` 为 no-op，本地多出的文件不删、本地写入不推。
+  - 该对排除整个 `.meta/`；远端删除仍通过墓碑预取/合并落到本地，本地删除不向上传播。
+  - 远端必须已有本组 `.meta/group.json` 且 `kind/id/instanceId` 一致；只读模式绝不认领/改写/写 alias，缺失或不一致只报冲突。
+  - 不参与墓碑确认与 GC 法定人数；`setGroupInstanceId(..., {rewriteRoots:true})` 跳过只读根；端点去重把 `ro` 与 `rw` 视为不同。
+  - 字段顺序：`id, type, options, accountBackendId, credentialMode, accessMode, description, createdAt`（`accessMode` 紧随 `credentialMode`）。
 
 **验收**：创建 data-sync 后端时只填存储位置即可成功接入，且与 config-sync 共用同一账户凭证。
 

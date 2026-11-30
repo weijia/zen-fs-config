@@ -289,6 +289,23 @@ The `accountFields` metadata for each backend type (registered via `BackendMetad
 | WebDAV | `url`, `username`, `password` | `rootPath` |
 | RemoteStorage | `userAddress`, `token` | (none) |
 
+### Read-Only Mirror Backends (`accessMode: 'ro'`)
+
+A data backend may declare `accessMode: 'ro'` to become a **pull-only mirror**. The remote is treated strictly as a source of truth that this device cannot write:
+
+| Mode | Pair direction | Local writes | Missing on remote | `.meta/` |
+|---|---|---|---|---|
+| `rw` (default) | `local → remote`, bidirectional | pushed | deleted on remote | synced (tombstones/versions) |
+| `ro` | `remote → local`, one-way | **not** pushed | **not deleted locally** | excluded from this pair |
+
+Rules:
+
+- Only backend types whose metadata declares `accessModes: ['rw','ro']` accept `ro`. Currently only **RemoteStorage** does: a scoped `r` token (e.g. `/app_data/:r`) physically cannot write, so a pull-only mirror is safe. Other types are rejected with a clear error.
+- The remote root must **already** contain this group's `.meta/group.json` with a matching `kind` / `id` / `instanceId`. A read-only backend never claims, rewrites, or aliases identity — if the descriptor is missing or mismatched, the backend is reported as a conflict (`canAdoptRemoteInstance` may still be offered for instance-only mismatches) and no pair is created.
+- Tombstones: a read-only backend never confirms tombstones (it is excluded from `tombstoneTargets()` / `allBackendIds()` / GC quorum), and its `.meta/` subtree is excluded from the pair. Remote deletions still reach the local store through the normal tombstone prefetch/merge path; local deletions never propagate upward.
+- Endpoint dedup treats `ro` and `rw` as distinct, so the same remote can be mirrored read-only alongside a writable replica without being collapsed.
+- On-device repeated "extra" files produce harmless delete-skip results each cycle (the target's `unlink` is a no-op). This is intentional: a read-only mirror must not delete local data it did not create.
+
 ## 5. Sync Rules (`.meta/sync-rules.json`)
 
 ```json
