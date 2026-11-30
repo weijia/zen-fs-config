@@ -46,7 +46,7 @@ import { createSerializerChain, configKeyToFilePath } from './serializer';
 import { createChrootFS } from './context-fs';
 import type { PathAwareSerializer } from './serializer';
 import { backendToSyncableFS } from './adapters';
-import { createBackend, mergeAccountFields, getAccountFields, getBackendMetadata, type BackendInstance } from './backend-registry';
+import { createBackend, mergeAccountFields, stripAccountFields, getAccountFields, getBackendMetadata, type BackendInstance } from './backend-registry';
 import { resolveLocalPrimary, localPrimaryType } from './folder-backend';
 import {
   LocalStorageUnavailableError,
@@ -390,9 +390,21 @@ function identityOptions(type: string, options: Record<string, unknown> | undefi
  * Generate a dedup key for a backend descriptor.
  * Two backends with the same type + endpoint-identity options (regardless of
  * key ordering or extra client-side tuning options) produce the same key.
+ *
+ * `credentialMode: 'config'` descriptors carry no account fields in `options`,
+ * so the referenced account id becomes part of the identity. Otherwise two
+ * backends pointing at the same repo under DIFFERENT accounts (e.g. Gitee
+ * `owner`, which is both an account field and an identity field) would collide
+ * and silently dedupe into one. Inline descriptors keep the legacy key.
  */
-function backendDedupKey(desc: BackendDescriptor): string {
-  return `${desc.type}:${stableOptionsKey(identityOptions(desc.type, desc.options))}`;
+function backendDedupKey(
+  desc: BackendDescriptor & { accountBackendId?: string; credentialMode?: 'inline' | 'config' },
+): string {
+  const accountPart =
+    desc.credentialMode === 'config' && desc.accountBackendId
+      ? `ref(${desc.accountBackendId}):`
+      : '';
+  return `${desc.type}:${accountPart}${stableOptionsKey(identityOptions(desc.type, desc.options))}`;
 }
 
 /**
@@ -441,7 +453,13 @@ function dedupeAppDataBackends(
   const byKey = new Map<string, AppDataBackendDescriptor>();
   const removed: AppDataBackendDescriptor[] = [];
   for (const b of backends) {
-    const key = backendDedupKey({ id: b.id, type: b.type, options: b.options });
+    const key = backendDedupKey({
+      id: b.id,
+      type: b.type,
+      options: b.options,
+      accountBackendId: b.accountBackendId,
+      credentialMode: b.credentialMode,
+    });
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, b);
@@ -3676,7 +3694,11 @@ export class ConfigRepo implements IConfigRepo {
     groupId: string,
     descriptor: AppDataBackendDescriptor,
   ): Promise<void> {
-    const backendPath = this.appDataBackendFilePath(descriptor.id);
+    // 引导副本同样不许带凭据（config 模式）。
+    const safe = descriptor.credentialMode === 'config'
+      ? { ...descriptor, options: stripAccountFields(descriptor.type, descriptor.options) }
+      : descriptor;
+    const backendPath = this.appDataBackendFilePath(safe.id);
     let existing: AppDataBackendFileDescriptor | null = null;
     try {
       const raw = await this.cachedFS.readFile(backendPath);
@@ -3692,7 +3714,7 @@ export class ConfigRepo implements IConfigRepo {
     }
     const merged = mergeBackendDescriptor(
       existing ?? undefined,
-      { ...descriptor, groupId } as AppDataBackendDescriptor,
+      { ...safe, groupId } as AppDataBackendDescriptor,
     );
     const text = serializeBackendDescriptor(merged as AppDataBackendFileDescriptor);
     const bytes = new TextEncoder().encode(text);
@@ -3757,9 +3779,11 @@ export class ConfigRepo implements IConfigRepo {
    */
   private async deriveAppDataBackendId(
     _groupId: string,
-    descriptor: Pick<AppDataBackendDescriptor, 'type' | 'options'>,
+    descriptor: Pick<AppDataBackendDescriptor, 'type' | 'options' | 'accountBackendId' | 'credentialMode'>,
   ): Promise<string> {
-    const fingerprint = `${descriptor.type}:${backendDedupKey({ id: '', type: descriptor.type, options: descriptor.options })}`;
+    // backendDedupKey 会把 config 模式的账号来源计入指纹：同端点不同账号不会被
+    // 派生成同一个文件 id。
+    const fingerprint = `${descriptor.type}:${backendDedupKey({ id: '', ...descriptor })}`;
     const hash = (await sha256(new TextEncoder().encode(fingerprint)))
       .replace(/^sha256:/, '')
       .slice(0, 10);
@@ -3767,10 +3791,30 @@ export class ConfigRepo implements IConfigRepo {
   }
 
   /**
-   * Resolve a backend descriptor's options by merging account fields
-   * from the referenced config-sync backend (if accountBackendId is set).
+   * 规范化一个数据组后端描述符，得到「可以落盘」的形状。
+   *
+   * `credentialMode: 'config'` 的描述符永远不保存账号字段：这里统一剥离，
+   * 保证 `.meta/backends/`、引导副本和 listDeclaredBackends() 都不会带凭据。
    */
-  private async resolveAppDataBackendOptions(desc: AppDataBackendDescriptor): Promise<Record<string, unknown>> {
+  prepareAppDataBackendDescriptor(desc: AppDataBackendDescriptor): AppDataBackendDescriptor {
+    if (desc.credentialMode !== 'config') return desc;
+    const stripped = stripAccountFields(desc.type, desc.options);
+    return stripped === desc.options ? desc : { ...desc, options: stripped };
+  }
+
+  /**
+   * Resolve the options a data backend must be CONNECTED with.
+   *
+   * - `credentialMode: 'config'` → borrow account fields from the referenced
+   *   config-sync backend at call time. The result is memory-only: callers must
+   *   persist the descriptor returned by prepareAppDataBackendDescriptor().
+   * - `credentialMode: 'inline'` (default) → legacy behavior: options are used
+   *   as-is; an optional `accountBackendId` still merges MISSING account fields.
+   */
+  async resolveAppDataBackendOptions(desc: AppDataBackendDescriptor): Promise<Record<string, unknown>> {
+    if (desc.credentialMode === 'config') {
+      return this.resolveConfigAccountOptions(desc);
+    }
     if (!desc.accountBackendId) {
       return desc.options;
     }
@@ -3782,6 +3826,75 @@ export class ConfigRepo implements IConfigRepo {
     }
     // Merge account fields from the referenced backend into this backend's options
     return mergeAccountFields(desc.type, accountBackend.options, desc.options);
+  }
+
+  /**
+   * `credentialMode: 'config'` 的账号解析。
+   *
+   * 规则（与设计稿一致）：
+   * - 必须有 accountBackendId，且在配置同步组里能找到同 id 的后端；
+   * - 类型必须一致（不做跨类型字段猜测）；
+   * - 必填账号字段在源里不能为空；
+   * - 账号字段一律以源为准（覆盖本地残留），其余字段用数据后端自己的。
+   * 错误信息只出现 backend id / 字段名，绝不带凭据值。
+   */
+  private async resolveConfigAccountOptions(desc: AppDataBackendDescriptor): Promise<Record<string, unknown>> {
+    const accountBackendId = typeof desc.accountBackendId === 'string' ? desc.accountBackendId.trim() : '';
+    if (!accountBackendId) {
+      throw new Error(
+        `数据后端「${desc.id}」使用 credentialMode=config，但没有指定 accountBackendId（账号来源）`,
+      );
+    }
+    const accountFields = getAccountFields(desc.type);
+    if (accountFields.length === 0) {
+      throw new Error(
+        `数据后端「${desc.id}」（${desc.type}）没有声明 accountFields，` +
+        `credentialMode=config 不适用；请改成 inline 或去掉该模式`,
+      );
+    }
+
+    const findSource = async () =>
+      (await this.readAllBackendDescriptors()).find((b) => b.id === accountBackendId);
+    let source = await findSource();
+    if (!source) {
+      // 配置可能刚被其它节点推送过来：强制重读一次再判定。
+      source = await findSource();
+    }
+    if (!source) {
+      throw new Error(
+        `配置同步组里找不到账号后端「${accountBackendId}」（数据后端「${desc.id}」需要它提供账号）。` +
+        `请先连接配置同步组、恢复该账号，或把该后端切换为 inline`,
+      );
+    }
+    if (source.type !== desc.type) {
+      throw new Error(
+        `数据后端「${desc.id}」的类型是 ${desc.type}，但账号后端「${accountBackendId}」的类型是 ` +
+        `${source.type}：credentialMode=config 要求同类型账号`,
+      );
+    }
+
+    const requiredKeys = new Set(
+      (getBackendMetadata(desc.type)?.fields ?? [])
+        .filter((f) => f.required && accountFields.includes(f.key))
+        .map((f) => f.key),
+    );
+    const missing = accountFields.filter((field) => {
+      const value = source!.options?.[field];
+      const empty = value === undefined || value === null || value === '';
+      return empty && requiredKeys.has(field);
+    });
+    if (missing.length > 0) {
+      throw new Error(
+        `账号后端「${accountBackendId}」缺少必填账号字段：${missing.join(', ')}（数据后端「${desc.id}」）`,
+      );
+    }
+
+    const resolved = { ...stripAccountFields(desc.type, desc.options) };
+    for (const field of accountFields) {
+      const value = source.options?.[field];
+      if (value !== undefined && value !== null) resolved[field] = value;
+    }
+    return resolved;
   }
 
   /**
@@ -3926,15 +4039,21 @@ export class ConfigRepo implements IConfigRepo {
 
     log.log(`[ConfigRepo] createAppDataGroup: creating "${id}" with ${backends.length} backend(s)`);
 
-    // Resolve account fields for each backend
+    // 声明值（可落盘）与运行时值（含账号）分开：credentialMode=config 的后端
+    // 只把位置字段写进 `.meta/backends/`，账号在每次连接时现取。
+    const declaredBackends: AppDataBackendDescriptor[] = [];
     const resolvedBackends: AppDataBackendDescriptor[] = [];
     for (const desc of backends) {
+      // 先规范化（config 模式剥离账号字段），再做 id 派生：派生指纹不应吃到凭据。
+      const prepared = this.prepareAppDataBackendDescriptor(desc);
       // UI 自动生成的占位 id（与组 id 相同）改为端点指纹：同一端点在任何节点
       // 都落到同一个文件名；用户显式填写的 id 保持原样，兼容旧配置与测试。
-      const backendId = desc.id === id ? await this.deriveAppDataBackendId(id, desc) : desc.id;
+      const backendId = prepared.id === id ? await this.deriveAppDataBackendId(id, prepared) : prepared.id;
       assertValidBackendId(backendId);
-      const mergedOptions = await this.resolveAppDataBackendOptions(desc);
-      resolvedBackends.push({ ...desc, id: backendId, options: mergedOptions });
+      const declared = { ...prepared, id: backendId };
+      declaredBackends.push(declared);
+      const runtimeOptions = await this.resolveAppDataBackendOptions(declared);
+      resolvedBackends.push({ ...declared, options: runtimeOptions });
     }
 
     // Cross-group uniqueness: no two groups may share the same remote endpoint
@@ -3947,17 +4066,19 @@ export class ConfigRepo implements IConfigRepo {
     const registered = await this.readAppDataGroupDescriptor(id).catch(() => null);
     // 显式新建空组时，如果引导副本或后端文件里已经有拓扑（新设备/清空本页后重连），
     // 采用已有拓扑而不是写一份空组：否则 reconcile 会把远端既有后端删掉。
-    if (resolvedBackends.length === 0 && registered) {
+    if (declaredBackends.length === 0 && registered) {
       const existingBackends = await this.resolveAppDataGroupBackends(id, registered);
-      if (existingBackends.length > 0) resolvedBackends.push(...existingBackends);
+      if (existingBackends.length > 0) declaredBackends.push(...existingBackends);
     }
     const instanceId = pickInstanceId(registered) ?? undefined;
 
-    // Create the data-sync group implementation
+    // Create the data-sync group implementation. It receives the DECLARED
+    // descriptors (no credentials in config mode) and resolves them itself
+    // before building pairs, so load-time and write-time share one path.
     const group = new AppDataGroupImpl(
       id,
       this.appId,
-      resolvedBackends,
+      declaredBackends,
       this.pollIntervalMs,
       this,
       // 显式新拓扑：以参数为准并写入 `.meta/backends/`。
@@ -4009,6 +4130,8 @@ export class ConfigRepo implements IConfigRepo {
     meta?: { name?: string; features?: Partial<SyncGroupFeatures>; instanceId?: string },
   ): Promise<void> {
     this.assertNotDisposed();
+    // 引导副本也绝不能带凭据：config 模式统一剥离后再写。
+    const safeBackends = backends.map((backend) => this.prepareAppDataBackendDescriptor(backend));
     // 保留显示名、能力位与组实例身份：增删后端不能把它们抹掉（实例身份
     // 一旦丢失/被换掉，远端归属校验就会误判成「别人的仓库」）。
     // 唯一例外是 meta.instanceId：用户确认「采用远端身份」后要显式覆盖。
@@ -4026,14 +4149,14 @@ export class ConfigRepo implements IConfigRepo {
       ...(instanceId ? { instanceId } : {}),
       ...(name ? { name } : {}),
       ...(features ? { features } : {}),
-      backends,
+      backends: safeBackends,
     };
     // 显式清空后端：这是用户真实意图（移除该组最后一个后端），允许推送空副本。
-    if (backends.length === 0) this.explicitEmptyDescriptors.add(id);
+    if (safeBackends.length === 0) this.explicitEmptyDescriptors.add(id);
     else this.explicitEmptyDescriptors.delete(id);
     await this.writeAppDataGroupDescriptorFile(id, descriptor);
     // 后端本身写在独立文件里：先补齐/删除文件，再推描述符（描述符不再含数组）。
-    await this.reconcileAppDataBackendFiles(id, backends);
+    await this.reconcileAppDataBackendFiles(id, safeBackends);
     // 描述符是「引导副本」：它必须尽快与数据组真实拓扑一致，否则远端会留旧值。
     this.scheduleDescriptorPush();
   }
@@ -4102,6 +4225,7 @@ export class ConfigRepo implements IConfigRepo {
     type: string,
     options: Record<string, unknown>,
     description?: string,
+    meta?: { accountBackendId?: string; credentialMode?: 'inline' | 'config' },
   ): Promise<AppDataGroup> {
     this.assertNotDisposed();
     assertValidBackendId(backendId);
@@ -4118,9 +4242,16 @@ export class ConfigRepo implements IConfigRepo {
       throw new Error(`Backend "${backendId}" not found in data group "${groupId}"`);
     }
 
-    // Validate the new parameters before disposing the existing pair. The
-    // group's own init also resolves account fields, so do that first.
-    const candidate = { ...declared[index], type, options, description: description ?? declared[index].description };
+    // Validate the new parameters before disposing the existing pair.
+    // 声明值（落盘）与解析值（建实例）分开：config 模式只落位置字段。
+    const candidate = this.prepareAppDataBackendDescriptor({
+      ...declared[index],
+      type,
+      options,
+      description: description ?? declared[index].description,
+      ...(meta?.accountBackendId !== undefined ? { accountBackendId: meta.accountBackendId } : {}),
+      ...(meta?.credentialMode !== undefined ? { credentialMode: meta.credentialMode } : {}),
+    });
     const mergedOptions = await this.resolveAppDataBackendOptions(candidate);
     const probe = await createBackend({ type, options: mergedOptions });
     // 顺手用这个实例做远端归属探测（不额外建连接）：同一个远端目录不能换给
@@ -4148,9 +4279,7 @@ export class ConfigRepo implements IConfigRepo {
     this.assertRemoteNotOwnedByOthers(probeRemote, backendId, groupId);
 
     const oldBackends = declared.map((b) => ({ ...b }));
-    const nextBackends = declared.map((b, i) =>
-      i === index ? { ...candidate, options: mergedOptions } : b,
-    );
+    const nextBackends = declared.map((b, i) => (i === index ? candidate : b));
     // 换后端参数不能换掉组身份：沿用现有实例身份（否则远端归属会失效）。
     const descriptorNow = await this.readAppDataGroupDescriptor(groupId);
     const instanceIdFromLive = live?.getGroupInstanceId();
@@ -4676,6 +4805,18 @@ class AppDataGroupImpl implements AppDataGroup {
         pruned = true;
         continue;
       }
+      // 防御：config 模式描述符不该带账号字段。带（旧版本/手工编辑/被别组
+      // 写坏）就就地剥掉并回写，避免凭据在本地与远端继续流传。
+      if (desc.credentialMode === 'config') {
+        const stripped = stripAccountFields(desc.type, desc.options);
+        if (stripped !== desc.options) {
+          const clean = { ...desc, options: stripped };
+          await writeBackendMetaDescriptor(this.localFS, clean);
+          kept.push(clean);
+          pruned = true;
+          continue;
+        }
+      }
       kept.push(desc);
     }
     // 共享根上不同成员可能用不同 backend id 指向同一个端点。`.meta/backends`
@@ -4733,7 +4874,12 @@ class AppDataGroupImpl implements AppDataGroup {
         await this.tombstones.remove(stale);
         tombstones = tombstones!.filter((t) => t !== stale);
       }
-      await writeBackendMetaDescriptor(this.localFS, desc);
+      // config 模式的后端定义不含账号字段：落盘前再兜底剥离一次（写入路径
+      // 不止一处，凭据绝不进 `.meta/backends/`）。
+      const clean = desc.credentialMode === 'config'
+        ? { ...desc, options: stripAccountFields(desc.type, desc.options) }
+        : desc;
+      await writeBackendMetaDescriptor(this.localFS, clean);
     }
 
     for (const old of (await readBackendMetaDescriptors(this.localFS)) ?? []) {
@@ -5007,7 +5153,9 @@ class AppDataGroupImpl implements AppDataGroup {
       for (const desc of this._backends ?? []) {
         let inst: any;
         try {
-          inst = await createBackend({ type: desc.type, options: desc.options });
+          // config 模式的账号在连接时现取（声明里没有凭据）。
+          const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+          inst = await createBackend({ type: desc.type, options: runtimeOptions });
         } catch (err) {
           roots.push({ backendId: desc.id, ok: false, reason: `创建后端失败：${(err as Error)?.message ?? String(err)}` });
           continue;
@@ -5083,7 +5231,8 @@ class AppDataGroupImpl implements AppDataGroup {
     }
     let instance: any;
     try {
-      instance = await createBackend({ type: desc.type, options: desc.options });
+      const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+      instance = await createBackend({ type: desc.type, options: runtimeOptions });
     } catch (err) {
       return { mode, ok: false, reason: `创建后端失败：${(err as Error)?.message ?? String(err)}` };
     }
@@ -5332,8 +5481,11 @@ class AppDataGroupImpl implements AppDataGroup {
     await Promise.all(this._backends.map(async (desc) => {
       let instance: any;
       try {
+        // credentialMode=config 的后端描述符不含账号：连接前从配置同步组现取
+        // （解析结果只在内存里，绝不回写描述符）。
+        const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
         instance = await withTimeout(
-          createBackend({ type: desc.type, options: desc.options }),
+          createBackend({ type: desc.type, options: runtimeOptions }),
           REPLICA_SETUP_TIMEOUT_MS,
           `数据组后端 ${desc.id} 创建实例`,
         );
@@ -5878,6 +6030,7 @@ class AppDataGroupImpl implements AppDataGroup {
     type: string,
     options: Record<string, unknown>,
     description?: string,
+    meta?: { accountBackendId?: string; credentialMode?: 'inline' | 'config' },
   ): Promise<void> {
     if (this.disposed) throw new Error('DataSyncGroup has been disposed');
     // 后台建对可能与 addBackend 竞争：等它先完成，避免同一后端建出两个 pair。
@@ -5888,7 +6041,17 @@ class AppDataGroupImpl implements AppDataGroup {
     }
 
     log.log(`[AppDataGroup:${this.groupId}] addBackend: creating ${id} (${type})...`);
-    const instance = await createBackend({ type, options });
+    // 声明值（落盘、不含凭据）与运行值（含账号）分开。
+    const declared: AppDataBackendDescriptor = this.parent.prepareAppDataBackendDescriptor({
+      id,
+      type,
+      options,
+      description,
+      ...(meta?.accountBackendId !== undefined ? { accountBackendId: meta.accountBackendId } : {}),
+      ...(meta?.credentialMode !== undefined ? { credentialMode: meta.credentialMode } : {}),
+    });
+    const runtimeOptions = await this.parent.resolveAppDataBackendOptions(declared);
+    const instance = await createBackend({ type, options: runtimeOptions });
 
     // 第一次加后端才定身份：先看本地描述符，再看这个根是否已有身份（老组的随机值
     // 必须沿用），都没有才按 appId+groupId 派生。定完先绑根，冲突就不建对。
@@ -5900,7 +6063,7 @@ class AppDataGroupImpl implements AppDataGroup {
         // 共享根候选：保留后端声明，但先不建同步对。UI 会读取
         // listBackendConflicts() 并提示用户是否 join-shared-root；用户确认后
         // 写 alias，再刷新页面重新连接。若直接抛错回滚，用户就没有这个入口。
-        const desc: AppDataBackendDescriptor = { id, type, options, description, createdAt: Date.now() };
+        const desc: AppDataBackendDescriptor = { ...declared, createdAt: Date.now() };
         this._backends = [...this._backends.filter((b) => b.id !== id), desc];
         try {
           const stale = (await this.tombstones.list()).find((t) => t.path === backendMetaFilePath(id));
@@ -5952,7 +6115,7 @@ class AppDataGroupImpl implements AppDataGroup {
       '/',
     );
 
-    const desc: AppDataBackendDescriptor = { id, type, options, description, createdAt: Date.now() };
+    const desc: AppDataBackendDescriptor = { ...declared, createdAt: Date.now() };
     this.dataBackends.set(id, { instance, syncable, pairId: pair.pairId, desc });
     this.backendStates.set(id, { backendId: id, pairId: pair.pairId });
     this.trackSyncErrors(id, pair.pairId);

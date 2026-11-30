@@ -147,6 +147,11 @@
 - FR8.1：data-sync 后端可声明 `accountBackendId`，复用对应 config-sync 后端的账户字段（token/owner/baseUrl 等）。
 - FR8.2：复用后 data-sync 后端只需提供存储位置字段（repo/branch/rootPath 等）。
 - FR8.3：提供 `mergeAccountFields(type, sourceOptions, targetOptions)`（不覆盖已有字段）与 `listAccountBackends()`。
+- FR8.4（凭证来源模式）：`AppDataBackendDescriptor.credentialMode` 取 `'inline'`（缺省，旧文件不变）或 `'config'`。
+  - `inline`：账户字段写在自身 `options` 里并随描述符落盘；`accountBackendId` 仅做创建期一次性补齐（目标已有字段优先）。
+  - `config`：描述符**永不保存账户字段**（`.meta/backends/{id}.json`、引导副本、`listDeclaredBackends()` 均经 `stripAccountFields()` 剥离）；每次建实例时由 `resolveAppDataBackendOptions()` 从配置同步组 `.meta/backends/{accountBackendId}.json` 现取，**源覆盖本地**，结果只留在内存、不回写。源缺失先重读一次再 fail-closed；类型必须一致；必填字段为空即报错（错误信息只含 backend id 与字段名，不含凭据值）。
+  - 去重键：`backendDedupKey` 对 `config` 模式附加 `ref({accountBackendId})` 维度 —— Gitee/GitHub 的 `owner` 同属 accountFields 与 identityFields，剥离后会丢失身份维度，不加该维度会把「同 repo 不同账号」误合并。
+  - 六个建实例入口（`createAppDataGroup`、`replaceAppDataGroupBackend`、`AppDataGroupImpl.runRemoteSetup/addBackend`、`resolveBackendConflict`、`rewriteRoots`、`api-v2 DataGroup.addBackend`）统一走该解析入口；`addBackend` 以「解析后的连接参数」判重。
 
 **验收**：创建 data-sync 后端时只填存储位置即可成功接入，且与 config-sync 共用同一账户凭证。
 

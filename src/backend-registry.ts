@@ -208,6 +208,30 @@ export function mergeAccountFields(
   return merged;
 }
 
+/**
+ * Drop every account field from an options object (returns the same object
+ * when the backend type declares no account fields).
+ *
+ * Used by `credentialMode: 'config'` data backends: their descriptor must
+ * never persist credentials — they only reference a config-sync backend.
+ */
+export function stripAccountFields(
+  type: string,
+  options: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const source = options ?? {};
+  const accountFields = getAccountFields(type);
+  if (accountFields.length === 0) return source;
+  let stripped: Record<string, unknown> | null = null;
+  for (const field of accountFields) {
+    if (source[field] !== undefined) {
+      stripped ??= { ...source };
+      delete stripped[field];
+    }
+  }
+  return stripped ?? source;
+}
+
 // ---------------------------------------------------------------------------
 // Helper: wrap a ZenFS FileSystem into a BackendInstance
 //

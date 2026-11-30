@@ -32,6 +32,16 @@ export interface DataBackendInput {
   type: string;
   options: Record<string, unknown>;
   description?: string;
+  /**
+   * Where the account credentials come from.
+   * - omitted / `'inline'`: account fields are in `options` (legacy behavior).
+   * - `'config'`: `options` must contain storage-location fields only; account
+   *   fields are borrowed from the config-sync backend `accountBackendId`
+   *   every time the group connects, and are never persisted.
+   */
+  credentialMode?: 'inline' | 'config';
+  /** Config-sync backend id that owns the account (required when mode='config'). */
+  accountBackendId?: string;
 }
 
 export interface AddBackendResult {
@@ -512,19 +522,51 @@ class DataGroupImpl implements DataGroup {
       return { backendId: byId.id, addedBackend: false };
     }
 
-    const endpointKey = backendEndpointKey(type, input.options);
-    const sameEndpoint = declared.find(
-      (backend) => backendEndpointKey(backend.type, backend.options) === endpointKey,
-    );
-    if (sameEndpoint) {
+    const credential = {
+      ...(input.credentialMode !== undefined ? { credentialMode: input.credentialMode } : {}),
+      ...(input.accountBackendId !== undefined ? { accountBackendId: input.accountBackendId } : {}),
+    };
+    if (credential.credentialMode === 'config' && !credential.accountBackendId) {
+      throw new InvalidBackendError('accountBackendId is required when credentialMode is "config"');
+    }
+
+    // 端点判定用「实际连接参数」而不是磁盘上的声明值：config 模式的声明里
+    // 没有账号字段（如 Gitee owner），只拿声明值比会误判成同一个端点。
+    const declaredInput = this.repo.prepareAppDataBackendDescriptor({
+      id: input.id ?? '',
+      type,
+      options: input.options,
+      ...credential,
+    });
+    const runtimeOptions = await this.repo.resolveAppDataBackendOptions(declaredInput);
+    const endpointKey = backendEndpointKey(type, runtimeOptions);
+    // 逐个按「解析后的连接参数」比对：config 模式的声明白盘上没有账号字段，
+    // 直接拿声明值比会漏判（同端点不同账号会被当成同一个）。
+    let sameEndpoint: (typeof declared)[number] | undefined;
+    for (const backend of declared) {
+      if (backend.type !== type) continue;
+      try {
+        const otherOptions = await this.repo.resolveAppDataBackendOptions(backend);
+        if (backendEndpointKey(backend.type, otherOptions) === endpointKey) {
+          sameEndpoint = backend;
+          break;
+        }
+      } catch {
+        /* 账号来源暂时不可用：无法判定为同一端点，交给 addBackend 失败 */
+      }
+    }
+    if (
+      sameEndpoint
+      && (input.credentialMode !== 'config' || sameEndpoint.accountBackendId === input.accountBackendId)
+    ) {
       return { backendId: sameEndpoint.id, addedBackend: false };
     }
 
-    await this.assertEndpointUnusedElsewhere(type, input.options);
+    await this.assertEndpointUnusedElsewhere(type, runtimeOptions);
 
     const id = input.id ?? generateBackendId(type, declared);
     try {
-      await this.group.addBackend(id, type, input.options, input.description);
+      await this.group.addBackend(id, type, input.options, input.description, credential);
     } catch (err) {
       throw new DataGroupBackendError(
         `Failed to add backend "${id}" to data group "${this.id}": ${errorMessage(err)}`,

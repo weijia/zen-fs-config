@@ -297,6 +297,19 @@ export interface AppDataBackendDescriptor {
   options: Record<string, unknown>;
   /** Optional: reuse account fields from a config-sync backend. */
   accountBackendId?: string;
+  /**
+   * Where the backend's account credentials come from.
+   *
+   * - `inline` (default for every legacy descriptor): account fields live in
+   *   `options` and are persisted with the descriptor. Self-contained: a device
+   *   that only has the data repo can still connect.
+   * - `config`: account fields are NEVER persisted. `options` holds only
+   *   storage-location fields; credentials are resolved at connect time from
+   *   the config-sync group's `.meta/backends/{accountBackendId}.json`.
+   *
+   * Missing field = `inline`, so old files keep working unchanged.
+   */
+  credentialMode?: 'inline' | 'config';
   description?: string;
   /**
    * Optional creation timestamp (ms). Used when deduplicating backends that
@@ -304,6 +317,18 @@ export interface AppDataBackendDescriptor {
    * this field are treated as legacy/oldest (e.g. a fixed `*-primary` id).
    */
   createdAt?: number;
+}
+
+/**
+ * 新增/修改数据组后端时可选的凭证来源参数。
+ * 与 `AppDataBackendDescriptor` 里的同名字段一一对应；单独抽出来是因为
+ * `addBackend()` / `replaceAppDataGroupBackend()` 的 options 只是位置字段。
+ */
+export interface BackendCredentialRef {
+  /** 配置同步组里提供账号的后端 id（`credentialMode: 'config'` 时必填）。 */
+  accountBackendId?: string;
+  /** 凭证来源模式，缺省 `inline`。 */
+  credentialMode?: 'inline' | 'config';
 }
 
 /**
@@ -663,6 +688,7 @@ export interface SyncGroupHandle {
     type: string,
     options: Record<string, unknown>,
     description?: string,
+    credential?: BackendCredentialRef,
   ): Promise<void>;
   removeBackend(id: string): Promise<void>;
   listBackends(): AppDataBackendDescriptor[];
@@ -907,10 +933,18 @@ export interface IConfigRepo {
    * an initial sync.
    * @param id Unique backend ID (e.g., "gitee-prod")
    * @param type Backend type name (must be registered via `registerBackend()`)
-   * @param options Options passed to the backend constructor
+   * @param options Options passed to the backend constructor (position fields
+   *   only when `credential.credentialMode === 'config'`)
    * @param description Optional human-readable description
+   * @param credential Where the account credentials come from (default: inline)
    */
-  addBackend(id: string, type: string, options: Record<string, unknown>, description?: string): Promise<void>;
+  addBackend(
+    id: string,
+    type: string,
+    options: Record<string, unknown>,
+    description?: string,
+    credential?: BackendCredentialRef,
+  ): Promise<void>;
 
   /**
    * Dynamically remove a replica backend.
@@ -1023,6 +1057,10 @@ export interface IConfigRepo {
   /**
    * Replace a data-sync backend's parameters (same semantics as
    * replaceBackend: old pair is rebuilt against the new target).
+   *
+   * `credential` switches/keeps the credential source; in `config` mode
+   * `options` must contain location fields only (account fields are stripped
+   * before persisting and resolved from the config group at connect time).
    */
   replaceAppDataGroupBackend(
     groupId: string,
@@ -1030,7 +1068,20 @@ export interface IConfigRepo {
     type: string,
     options: Record<string, unknown>,
     description?: string,
+    credential?: BackendCredentialRef,
   ): Promise<AppDataGroup>;
+
+  /**
+   * 规范化一个数据组后端描述符：`credentialMode: 'config'` 时剥离账号字段，
+   * 保证落盘的描述符里没有凭据。
+   */
+  prepareAppDataBackendDescriptor(desc: AppDataBackendDescriptor): AppDataBackendDescriptor;
+
+  /**
+   * 解析数据组后端「连接时」使用的 options（可能包含从配置同步组借来的账号）。
+   * 返回值为内存态，调用方不得回写磁盘。
+   */
+  resolveAppDataBackendOptions(desc: AppDataBackendDescriptor): Promise<Record<string, unknown>>;
 
   /**
    * Remove a data-sync group (stops sync, removes descriptor).
