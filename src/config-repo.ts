@@ -41,6 +41,7 @@ import type {
   GroupInstanceIdRootResult,
   ReplicaSetupSummary,
   SyncGroupSyncEvent,
+  CredentialStalenessEntry,
 } from './types';
 import { createSerializerChain, configKeyToFilePath } from './serializer';
 import { createChrootFS } from './context-fs';
@@ -4408,6 +4409,167 @@ export class ConfigRepo implements IConfigRepo {
     return this.getAppDataGroup(groupId);
   }
 
+  /**
+   * 批量转换一个数据组所有后端的凭证来源。
+   *
+   * 逐个走 `convertAppDataBackendCredentialMode`（每次重建同步对，远端数据不动）；
+   * 单个失败只记入 `skipped`，不影响其它后端。类型没有账号字段的后端天然无需转换。
+   */
+  async convertAppDataGroupCredentialMode(
+    groupId: string,
+    target: 'config' | 'inline',
+    options: {
+      accountBackendIdByType?: Record<string, string>;
+      backendIds?: string[];
+    } = {},
+  ): Promise<{ converted: string[]; skipped: Array<{ backendId: string; reason: string }> }> {
+    this.assertNotDisposed();
+    const descriptor = await this.readAppDataGroupDescriptor(groupId);
+    if (!descriptor) {
+      throw new Error(`App data group "${groupId}" not found`);
+    }
+    const live = this.appDataGroups.get(groupId);
+    const declared = live?.listDeclaredBackends()
+      ?? await this.resolveAppDataGroupBackends(groupId, descriptor);
+    const accountBackends = target === 'config' ? await this.listAccountBackends() : [];
+
+    const converted: string[] = [];
+    const skipped: Array<{ backendId: string; reason: string }> = [];
+
+    for (const desc of declared) {
+      if (options.backendIds && !options.backendIds.includes(desc.id)) continue;
+      if (getAccountFields(desc.type).length === 0) continue;
+
+      if (target === 'config') {
+        if (desc.credentialMode === 'config' && desc.accountBackendId) continue;
+        let accountBackendId = options.accountBackendIdByType?.[desc.type];
+        if (!accountBackendId) {
+          const sameType = accountBackends.filter((b) => b.type === desc.type);
+          if (sameType.length === 1) {
+            accountBackendId = sameType[0].id;
+          } else {
+            skipped.push({
+              backendId: desc.id,
+              reason: sameType.length === 0
+                ? `配置同步组里没有 ${desc.type} 类型的账号后端`
+                : `${desc.type} 类型有 ${sameType.length} 个账号后端，请用 accountBackendIdByType 指定`,
+            });
+            continue;
+          }
+        }
+        try {
+          await this.convertAppDataBackendCredentialMode(groupId, desc.id, 'config', { accountBackendId });
+          converted.push(desc.id);
+        } catch (err) {
+          skipped.push({
+            backendId: desc.id,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+        continue;
+      }
+
+      if (desc.credentialMode !== 'config') continue;
+      try {
+        await this.convertAppDataBackendCredentialMode(groupId, desc.id, 'inline');
+        converted.push(desc.id);
+      } catch (err) {
+        skipped.push({
+          backendId: desc.id,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return { converted, skipped };
+  }
+
+  /**
+   * 让引用模式的后端用上配置组里的最新账号：先全部解析成功，再整体重建同步对。
+   *
+   * 不做「热替换凭据」：后端实例的凭据在创建时就固定了，只能重建 pair。
+   * 整体重建一次即可，不必逐个后端拆装，也避免中途半旧半新。
+   */
+  async refreshAppDataGroupCredentials(
+    groupId: string,
+    backendIds?: string[],
+  ): Promise<{ refreshed: string[] }> {
+    this.assertNotDisposed();
+    const descriptor = await this.readAppDataGroupDescriptor(groupId);
+    if (!descriptor) {
+      throw new Error(`App data group "${groupId}" not found`);
+    }
+    const live = this.appDataGroups.get(groupId);
+    const declared = live?.listDeclaredBackends()
+      ?? await this.resolveAppDataGroupBackends(groupId, descriptor);
+    const targets = declared.filter((b) =>
+      b.credentialMode === 'config'
+      && !!b.accountBackendId
+      && (!backendIds || backendIds.includes(b.id)));
+    if (targets.length === 0) return { refreshed: [] };
+
+    // fail-closed：只要有一个引用的账号现在解析不出来，就什么也不拆。
+    for (const target of targets) {
+      await this.resolveAppDataBackendOptions(target);
+    }
+
+    const oldBackends = declared.map((b) => ({ ...b }));
+    const instanceIdNow = await this.readAppDataGroupDescriptor(groupId);
+    const instanceIdFromLive = live?.getGroupInstanceId();
+    const instanceId = pickInstanceId(instanceIdNow)
+      ?? (isValidGroupInstanceId(instanceIdFromLive) ? instanceIdFromLive : undefined);
+
+    if (live) {
+      await live.dispose();
+      this.appDataGroups.delete(groupId);
+    }
+
+    try {
+      const group = new AppDataGroupImpl(
+        groupId,
+        this.appId,
+        oldBackends,
+        this.pollIntervalMs,
+        this,
+        { backendsAreAuthoritative: true, ...(instanceId ? { instanceId } : {}) },
+      );
+      await group.init();
+      await this.updateAppDataGroupDescriptor(groupId, group.listDeclaredBackends());
+      this.appDataGroups.set(groupId, group);
+      return { refreshed: targets.map((t) => t.id) };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      log.warn(`[ConfigRepo] refreshAppDataGroupCredentials: "${groupId}" failed, rolling back:`, err);
+      try {
+        const restored = new AppDataGroupImpl(
+          groupId,
+          this.appId,
+          oldBackends,
+          this.pollIntervalMs,
+          this,
+          { backendsAreAuthoritative: true, ...(instanceId ? { instanceId } : {}) },
+        );
+        await restored.init();
+        await this.updateAppDataGroupDescriptor(groupId, restored.listDeclaredBackends());
+        this.appDataGroups.set(groupId, restored);
+      } catch (rollbackErr) {
+        log.error('[ConfigRepo] refreshAppDataGroupCredentials: rollback ALSO failed:', rollbackErr);
+      }
+      throw new Error(`刷新账号失败：${reason}（已尝试恢复原连接）`);
+    }
+  }
+
+  /**
+   * 引用账号是否已过期。只检查**已加载**的组（未加载就没有同步对，谈不上
+   * 用着旧账号）；返回空数组即无需处理。
+   */
+  async getAppDataGroupCredentialStaleness(groupId: string): Promise<CredentialStalenessEntry[]> {
+    this.assertNotDisposed();
+    const live = this.appDataGroups.get(groupId);
+    if (!live?.checkCredentialStaleness) return [];
+    return live.checkCredentialStaleness();
+  }
+
   async getConfigSyncGroupDescriptor(): Promise<ConfigSyncGroupDescriptor | null> {    this.assertNotDisposed();
     for (const path of [CONFIG_SYNC_GROUP_FILE, LEGACY_CONFIG_SYNC_GROUP_FILE]) {
       try {
@@ -4719,6 +4881,30 @@ interface PreparedDataBackend {
   instance: any;
   remote: GroupDescriptor | null;
   readError?: string;
+  /** 连接时解析出的运行时 options（含从配置组借来的账号，仅内存）。 */
+  runtimeOptions?: Record<string, unknown>;
+}
+
+/**
+ * 账号字段指纹：把账号值做一次 32 位 FNV-1a 哈希，只用于「变了没有」的判断。
+ *
+ * 不能直接存原文——`getBackendSyncStates()` 是公开的，存原文等于把凭据泄
+ * 出去；哈希不可逆，且对比范围只有同类型同字段。
+ */
+function accountFingerprint(type: string, options: Record<string, unknown> | undefined): string {
+  const fields = getAccountFields(type);
+  const payload = fields
+    .map((f) => {
+      const v = options?.[f];
+      return `${f}=${typeof v === 'string' ? v : JSON.stringify(v ?? '')}`;
+    })
+    .join('\u0001');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < payload.length; i += 1) {
+    hash ^= payload.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
 }
 
 class AppDataGroupImpl implements AppDataGroup {
@@ -5639,6 +5825,38 @@ class AppDataGroupImpl implements AppDataGroup {
   }
 
   /**
+   * 检查引用模式后端的账号是否在连接后变过。
+   *
+   * 判定靠连接时记下的账号指纹（不可逆）；解析失败也算过期（fail-closed），
+   * 因为下一次重连一定会失败，UI 需要提前提示而不是等同步报错。
+   */
+  async checkCredentialStaleness(): Promise<CredentialStalenessEntry[]> {
+    const out: CredentialStalenessEntry[] = [];
+    for (const desc of this._backends) {
+      if (desc.credentialMode !== 'config' || !desc.accountBackendId) continue;
+      const recorded = this.backendStates.get(desc.id)?.credentialFingerprint;
+      try {
+        const runtime = await this.parent.resolveAppDataBackendOptions(desc);
+        const current = accountFingerprint(desc.type, runtime);
+        if (recorded && current !== recorded) {
+          out.push({
+            backendId: desc.id,
+            accountBackendId: desc.accountBackendId,
+            reason: '引用的账号已变更，需要刷新连接',
+          });
+        }
+      } catch (err) {
+        out.push({
+          backendId: desc.id,
+          accountBackendId: desc.accountBackendId,
+          reason: `引用的账号已无法解析：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
    * 后台远端阶段：建实例（并发 + 逐项超时）→ 定身份 → 写 group.json → 建同步对 →
    * 首同步 → watch。内部兜住所有错误（失败落 backendStates），不会 reject。
    */
@@ -5729,7 +5947,7 @@ class AppDataGroupImpl implements AppDataGroup {
           readError = (err as Error)?.message ?? String(err);
           log.warn(`[AppDataGroup:${this.groupId}] failed to read remote group.json of "${desc.id}":`, err);
         }
-        prepared.push({ desc, instance, remote, readError });
+        prepared.push({ desc, instance, remote, readError, runtimeOptions });
       } catch (err: any) {
         try { await instance?.dispose?.(); } catch { /* best effort */ }
         const message = err instanceof Error ? err.message : String(err);
@@ -5783,7 +6001,13 @@ class AppDataGroupImpl implements AppDataGroup {
         const syncable = backendToSyncableFS(instance, `${desc.type}(${desc.id})`);
         const pair = this.addDataPair(desc, instance, localSyncable, syncable);
         this.dataBackends.set(desc.id, { instance, syncable, pairId: pair.pairId, desc });
-        this.backendStates.set(desc.id, { backendId: desc.id, pairId: pair.pairId });
+        this.backendStates.set(desc.id, {
+          backendId: desc.id,
+          pairId: pair.pairId,
+          ...(desc.credentialMode === 'config'
+            ? { credentialFingerprint: accountFingerprint(desc.type, item.runtimeOptions) }
+            : {}),
+        });
 
         // Pair events (`sync:start` / `sync:end` / `sync:error` / `conflict`)
         // are wired by trackSyncErrors().
@@ -6313,7 +6537,13 @@ class AppDataGroupImpl implements AppDataGroup {
 
     const desc: AppDataBackendDescriptor = { ...declared, createdAt: Date.now() };
     this.dataBackends.set(id, { instance, syncable, pairId: pair.pairId, desc });
-    this.backendStates.set(id, { backendId: id, pairId: pair.pairId });
+    this.backendStates.set(id, {
+      backendId: id,
+      pairId: pair.pairId,
+      ...(declared.credentialMode === 'config'
+        ? { credentialFingerprint: accountFingerprint(type, runtimeOptions) }
+        : {}),
+    });
     this.trackSyncErrors(id, pair.pairId);
     this._backends = [...this._backends.filter(b => b.id !== id), desc];
     log.log(`[AppDataGroup:${this.groupId}] addBackend: ${id} (${type}) connected, pair=${pair.pairId}`);

@@ -441,9 +441,44 @@ const unsubscribe = repo.onSyncEvent((event) => {
 
 
 
+### 4.5 凭证来源与引用（`credentialMode`）
+
+数据组后端的账号可以有两种来源，由 `AppDataBackendDescriptor.credentialMode` 区分：
+
+| 模式 | 落盘内容 | 连接时 | 账号变更后 |
+|---|---|---|---|
+| `inline`（缺省，旧行为） | 账号字段写在自身 `options` | 直接用 | 改后端参数即可 |
+| `config` | **只存位置字段**，`accountBackendId` 指向配置组后端 | 每次建实例前从配置组现取（源覆盖本地） | 需要显式刷新 |
+
+- 剥离发生在所有写盘点（`.meta/backends/{id}.json`、引导副本、`listDeclaredBackends()`）；解析结果只在内存，绝不回写。
+- 引用要求**同类型**、必填账号字段非空；错误信息只出现 backend id 与字段名，不带凭据值。
+- 去重键附加 `ref({accountBackendId})` 维度：Gitee/GitHub 的 `owner` 同时是账号字段和身份字段，剥离后不加该维度会把「同 repo 不同账号」误合并。
+
+账号生命周期（连接后用着旧凭据的问题）：
+
+1. `getAppDataGroupCredentialStaleness(groupId)`：连接时对账号字段做 32 位 FNV-1a 指纹存进 `BackendSyncState.credentialFingerprint`（不可逆，公开状态不泄密）。之后对比当前解析结果，变了 / 解析不出来都报告 stale。
+2. `refreshAppDataGroupCredentials(groupId, backendIds?)`：**先**把目标账号全部解析成功，**再**整体重建一次全部同步对。任一解析失败即中止，旧连接保留（fail-closed）。
+3. `convertAppDataGroupCredentialMode(groupId, 'config' | 'inline', { accountBackendIdByType?, backendIds? })`：批量转换，逐个走单后端转换；同类型账号后端唯一才自动配对，多个必须显式指定；单条失败进 `skipped`。
+
+不提供「热换密钥」：后端实例的凭据在创建时固定，只能重建 pair；整体重建而非逐后端拆装，避免一半新一半旧。
+
+### 4.6 只读镜像后端（`accessMode: 'ro'`）
+
+`accessMode` 缺省 `rw`。v1 只有 `RemoteStorage` 声明支持（后端元数据 `accessModes: ['rw','ro']`），因为它可以用只读 scope 的 token（如 `/app_data/:r`）物理上保证只读。
+
+| 模式 | 同步对方向 | 本地写入 | 远端缺失 | `.meta/` |
+|---|---|---|---|---|
+| `rw` | 本地 ↔ 远端 | 上传 | 本地删除 | 参与 |
+| `ro` | 远端 → 本地（OneWay） | **不上传** | **不删本地** | 整个排除 |
+
+- 本地 target 的 `unlink` 是 no-op：本地多出的文件每轮都产生无害的「跳过删除」结果。
+- 远端必须**已有**本组 `.meta/group.json` 且 `kind/id/instanceId` 一致；只读后端从不认领、不改写、不写 alias，缺失或不一致只报冲突（`canAdoptRemoteInstance` 仍可用于仅实例不一致的情形）。
+- 不参与墓碑确认与 GC 法定人数；`setGroupInstanceId(..., { rewriteRoots: true })` 跳过只读根；端点去重把 `ro` 与 `rw` 视为不同，同一远端可以同时有可写副本和只读镜像。
+
 ***
 
 ## 5. 身份（instanceId）
+
 
 ### 5.1 语义
 

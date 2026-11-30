@@ -306,6 +306,19 @@ Rules:
 - Endpoint dedup treats `ro` and `rw` as distinct, so the same remote can be mirrored read-only alongside a writable replica without being collapsed.
 - On-device repeated "extra" files produce harmless delete-skip results each cycle (the target's `unlink` is a no-op). This is intentional: a read-only mirror must not delete local data it did not create.
 
+### Credential Lifecycle (`credentialMode: 'config'`)
+
+A referenced account can change after the data backend connected, and the backend instance keeps the credentials it was created with. Rather than hot-swapping secrets inside a live backend, the library exposes three explicit operations:
+
+| Operation | What it does | Failure mode |
+|---|---|---|
+| `getAppDataGroupCredentialStaleness(groupId)` | compares each `config` backend's account fingerprint (32-bit FNV-1a over account fields, stored at connect time) with the source's current values | source gone / unparsable → reported as stale with a reason |
+| `refreshAppDataGroupCredentials(groupId, backendIds?)` | re-resolves every referenced account first, then rebuilds **all** sync pairs once, so nothing is half-old | any resolve error aborts before teardown (old pairs stay) |
+| `convertAppDataGroupCredentialMode(groupId, 'config' \| 'inline')` | batch converts every backend with account fields; auto-pairs a config backend only when exactly one of the same type exists | per-backend failures land in `skipped` with a reason |
+
+**Staleness is detected, never repaired silently.** The fingerprint is irreversible and is exposed only through `BackendSyncState.credentialFingerprint`, so `getBackendSyncStates()` never leaks the secret. A stale backend keeps working until the next reconnect — the UI is expected to show a "credentials changed, refresh" hint instead of blocking sync. Refresh is whole-group because a pair rebuild is the only way to replace runtime credentials, and rebuilding per backend would restart identity/handshake N times.
+
+
 ## 5. Sync Rules (`.meta/sync-rules.json`)
 
 ```json

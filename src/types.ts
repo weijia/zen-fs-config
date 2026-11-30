@@ -394,6 +394,24 @@ export interface BackendSyncState {
    * option is missing), so no sync pair exists for it.
    */
   error?: { message: string; timestamp: number };
+  /**
+   * 连接时解析出的账号字段指纹（不可逆、不含原值）。
+   *
+   * 只对 `credentialMode: 'config'` 的后端记录：用来判断引用的配置组账号
+   * 是否在连接后变更过（见 `getAppDataGroupCredentialStaleness`）。
+   */
+  credentialFingerprint?: string;
+}
+
+/**
+ * 一条「凭证可能已过期」的结果：数据后端仍连着连接时那套账号，但引用源
+ * 的账号字段已经变了（或已解析不出）。
+ */
+export interface CredentialStalenessEntry {
+  backendId: string;
+  accountBackendId?: string;
+  /** 面向用户的说明，不含任何凭据值。 */
+  reason: string;
 }
 
 /**
@@ -739,6 +757,12 @@ export interface AppDataGroup extends SyncGroupHandle {
    * 未启动时立即 resolve，永不 reject。旧版本没有该方法，调用方按可选处理。
    */
   whenBackendsReady?: () => Promise<void>;
+  /**
+   * 检查 `credentialMode: 'config'` 的后端是否还在用「连接时那套账号」。
+   * 返回空数组 = 都是最新的；非空 = 需要 `refreshAppDataGroupCredentials`。
+   * 旧版本没有该方法，调用方按可选处理。
+   */
+  checkCredentialStaleness?: () => Promise<CredentialStalenessEntry[]>;
 }
 
 
@@ -1097,6 +1121,37 @@ export interface IConfigRepo {
     target: 'config' | 'inline',
     options?: { accountBackendId?: string },
   ): Promise<AppDataGroup>;
+
+  /**
+   * 批量把一个数据组的所有后端转成同一种凭证来源。
+   *
+   * `'config'` 时按类型自动配对配置组里的账号后端（同类型只有一个才自动选；
+   * 多个时必须用 `accountBackendIdByType` 指定）。无法转换的后端会出现在
+   * `skipped` 里并给出原因，不会中断其它后端。
+   */
+  convertAppDataGroupCredentialMode(
+    groupId: string,
+    target: 'config' | 'inline',
+    options?: {
+      accountBackendIdByType?: Record<string, string>;
+      backendIds?: string[];
+    },
+  ): Promise<{ converted: string[]; skipped: Array<{ backendId: string; reason: string }> }>;
+
+  /**
+   * 重新解析并重建所有 `credentialMode: 'config'`（或指定 id）的同步对，
+   * 让数据后端用上配置组里的**最新**账号。先全部解析成功才拆旧对。
+   */
+  refreshAppDataGroupCredentials(
+    groupId: string,
+    backendIds?: string[],
+  ): Promise<{ refreshed: string[] }>;
+
+  /**
+   * 检查数据组后端的引用账号是否已过期（连接后配置组账号字段变了）。
+   * 只返回需要刷新的条目，不含任何凭据值。
+   */
+  getAppDataGroupCredentialStaleness(groupId: string): Promise<CredentialStalenessEntry[]>;
 
   /**
    * 规范化一个数据组后端描述符：`credentialMode: 'config'` 时剥离账号字段，

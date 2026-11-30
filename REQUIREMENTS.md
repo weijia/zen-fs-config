@@ -158,6 +158,10 @@
   - 远端必须已有本组 `.meta/group.json` 且 `kind/id/instanceId` 一致；只读模式绝不认领/改写/写 alias，缺失或不一致只报冲突。
   - 不参与墓碑确认与 GC 法定人数；`setGroupInstanceId(..., {rewriteRoots:true})` 跳过只读根；端点去重把 `ro` 与 `rw` 视为不同。
   - 字段顺序：`id, type, options, accountBackendId, credentialMode, accessMode, description, createdAt`（`accessMode` 紧随 `credentialMode`）。
+- FR8.6（凭证生命周期）：连接后引用的账号可能变化，必须能检测并显式修复，不能热换密钥。
+  - `getAppDataGroupCredentialStaleness(groupId)`：对每个 `config` 后端比较「连接时记下的账号指纹」与当前解析结果。指纹为账号字段的 32 位 FNV-1a，不可逆，只经 `BackendSyncState.credentialFingerprint` 暴露；源缺失/不可解析也报 stale（fail-closed 提示）。
+  - `refreshAppDataGroupCredentials(groupId, backendIds?)`：先对所有目标重新解析（任一失败即中止、旧连接保留），再整体重建一次全部同步对；返回 `{ refreshed: [...] }`。
+  - `convertAppDataGroupCredentialMode(groupId, 'config' | 'inline', { accountBackendIdByType?, backendIds? })`：批量转换，逐个走单后端转换；同类型账号后端唯一才自动配对，多个必须显式指定；单条失败进 `skipped`（含原因），不中断其它后端。
 
 **验收**：创建 data-sync 后端时只填存储位置即可成功接入，且与 config-sync 共用同一账户凭证。
 
