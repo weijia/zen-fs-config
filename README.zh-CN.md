@@ -33,6 +33,23 @@ npm install zen-fs-remotestoragejs # RemoteStorage 副本
 >
 > **云后端是可选对等依赖，由你（使用者）自行安装，`zen-fs-config` 并不打包它们。** 核心会**预注册** `GitHub`、`Gitee`、`RemoteStorage` 这三种后端**类型**（因此你可以直接把 `type: 'Gitee'` 等传给 `addBackend`/`connect`，无需调用 `registerBackend`），但**不包含它们的实现包**。你必须自己 `npm install` 对应包；否则 `createBackend()` 会抛出明确的"未安装——请运行 `npm install <pkg>`"提示。这样可保持核心包体积精简，也不会强制所有人都带上网络依赖。
 
+### 国内镜像 / 本地加速（不改动 lockfile）
+
+本仓库根目录提交了 `.npmrc`（`registry=https://registry.npmjs.org/`），保证 `package-lock.json` 里的 `resolved` 主机名始终是官方 registry——否则 CI 一旦用 npm 12（`allow-remote=none`）就会 `EALLOWREMOTE` 拒装。
+
+本地想走镜像而不污染 lockfile，用 `npm ci` 加一次性 registry 覆盖即可：
+
+```bash
+# 只装、不改 lock：npm 会把锁里的 npmjs 地址改写为当前 registry 去下载
+npm ci --registry=https://registry.npmmirror.com
+```
+
+**加/升级依赖时不要带镜像参数**（`npm install <pkg>` 会把当时 registry 的绝对 URL 写进 lock），若不慎写入，提交前归一化：
+
+```bash
+npm i --package-lock-only --registry=https://registry.npmjs.org
+```
+
 ## 通过 `<script>` 标签直接使用（无需构建）
 
 包内置了一个自包含的浏览器构建 `dist/zen-fs-config.js`，它把**核心**依赖（`@zenfs/core`、`@zenfs/dom`、`zen-fs-sync`、`zen-fs-cache`）打包在一起，并将库挂载到全局变量 `window.ZenFSConfig`。无需 npm install、无需打包工具，直接放入任意 HTML 页面即可。**云后端（GitHub / Gitee / RemoteStorage）并不包含在自包含包内**——见下方小节，了解如何在 `<script>` 模式下启用它们（**无需 import map**）。

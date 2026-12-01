@@ -24,10 +24,27 @@ jobs:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
-      # Node 24 自带 npm 11；保险起见仍升级到最新版
-      # （trusted publishing 要求 npm >= 11.5.0）。
-      - name: Upgrade npm for OIDC trusted publishing
-        run: npm install -g npm@latest && npm --version
+      # 固定 npm 11：npm 12 默认 `allow-remote=none`，会拒绝 resolved 主机与
+      # registry 不一致的 tarball（EALLOWREMOTE）。装 `npm@latest` 等于让"同一份
+      # lock 能不能装"随上游漂移，所以这里钉死大版本。
+      # trusted publishing 只要求 npm >= 11.5.0，11 线足够。
+      - name: Pin npm for OIDC trusted publishing
+        run: npm install -g npm@11 && npm --version
+
+      - name: Verify lockfile registry host
+        run: |
+          cfg="$(npm config get registry)"; cfg="${cfg%/}"
+          hosts="$(grep -oE '"resolved": "https?://[^/]+' package-lock.json | sed -E 's/.*:\/\///' | sort -u)"
+          echo "registry under test: ${cfg}"
+          echo "resolved hosts:"; echo "${hosts}"
+          bad=0
+          for h in ${hosts}; do
+            if [ "https://${h}" != "${cfg}" ]; then
+              echo "::error::package-lock.json resolved host '${h}' != registry '${cfg}'"
+              bad=1
+            fi
+          done
+          [ "${bad}" -eq 0 ]
 
       - name: Install dependencies
         run: npm ci

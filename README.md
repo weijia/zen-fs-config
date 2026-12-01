@@ -36,6 +36,24 @@ npm install zen-fs-remotestoragejs # RemoteStorage replica
 >
 > **Cloud backends are optional peer dependencies, installed by you (the consumer), not bundled by `zen-fs-config`.** The core *pre-registers* the `GitHub`, `Gitee`, and `RemoteStorage` backend **types** (so you can pass `type: 'Gitee'`, etc. straight to `addBackend`/`connect` without calling `registerBackend`), but it does **not** ship their implementations. You must `npm install` the matching package yourself; otherwise `createBackend()` throws a clear "package not installed — run `npm install <pkg>`" hint. This keeps the core bundle small and avoids forcing an internet dependency on everyone.
 
+### Installing behind a mirror (without dirtying the lockfile)
+
+This repo commits an `.npmrc` with `registry=https://registry.npmjs.org/`, so the `resolved` hosts in `package-lock.json` always point at the official registry. If they don't, CI running npm 12 (`allow-remote=none`) refuses to install with `EALLOWREMOTE`.
+
+To use a mirror locally **without touching the lockfile**, run `npm ci` with a one-off registry override:
+
+```bash
+# installs only — npm rewrites the npmjs hosts to this registry for download
+npm ci --registry=https://registry.npmmirror.com
+```
+
+Do **not** pass the mirror when adding or updating packages: `npm install <pkg>` stamps the then-current registry's absolute URL into the lock. If it happens, normalise before committing:
+
+```bash
+npm i --package-lock-only --registry=https://registry.npmjs.org
+```
+
+
 ## Usage via `<script>` tag (no build step)
 
 A self-contained browser bundle is published at `dist/zen-fs-config.js`. It bundles the **core** dependencies (`@zenfs/core`, `@zenfs/dom`, `zen-fs-sync`, `zen-fs-cache`) and exposes the library on the global `window.ZenFSConfig`. No npm install, no bundler — just drop it into any HTML page. **Cloud backends (GitHub / Gitee / RemoteStorage) are NOT bundled** — see the section below to enable them in `<script>` mode with **no import map required**.
