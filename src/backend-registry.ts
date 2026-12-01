@@ -117,6 +117,33 @@ export interface BackendMetadata {
 const registry = new Map<string, BackendFactory>();
 const metadataRegistry = new Map<string, BackendMetadata>();
 
+/**
+ * 重复加载检测（dev 期告警，不阻断）。
+ *
+ * registry 是模块级的 Map。宿主如果把 zen-fs-config 打成/装成两份（pnpm 重复实例、
+ * 宿主与 UI 各带一份、子路径入口与主入口分属不同副本），就会出现：宿主在 A 上
+ * registerBackend()，configurator 却在 B 上 createBackend() —— 后端"注册了却用不上"，
+ * 而且不会报任何错。这里留一个可观测 token，重复加载时告警一次，把这类隐性故障
+ * 变成一眼可见的警告。
+ */
+const REGISTRY_TOKEN = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const REGISTRY_GLOBAL_KEY = '__zenfsConfigRegistryToken';
+try {
+  const g = globalThis as any;
+  const previous = g[REGISTRY_GLOBAL_KEY];
+  if (previous && previous !== REGISTRY_TOKEN) {
+    console.warn(
+      `[zen-fs-config] 检测到多份实例（registry token ${previous} ≠ ${REGISTRY_TOKEN}）：` +
+        'registerBackend() 与 createBackend() 可能落在不同 registry 上，后端会"注册了却用不上"。' +
+        '请确保宿主只加载一份 zen-fs-config（检查重复依赖 / 打包 external 配置）。',
+    );
+  } else {
+    g[REGISTRY_GLOBAL_KEY] = REGISTRY_TOKEN;
+  }
+} catch {
+  /* 非浏览器/受限环境忽略 */
+}
+
 export function registerBackend(type: string, factory: BackendFactory, metadata?: BackendMetadata): void {
   registry.set(type, factory);
   if (metadata) {
@@ -520,6 +547,19 @@ const OPTIONAL_BACKEND_GLOBALS: Record<string, string[]> = {
 };
 
 /**
+ * Map optional peer package name -> the subpath entry that statically imports it.
+ * These entries live in `src/backends/*`: importing one is what makes a bundler
+ * (Vite/Rollup/webpack) statically resolve a package the core can only reach
+ * through a runtime-computed `import(pkg)`.
+ */
+const OPTIONAL_BACKEND_SUBPATHS: Record<string, string> = {
+  'zen-fs-github': 'zen-fs-config/backends/github',
+  'zen-fs-gitee': 'zen-fs-config/backends/gitee',
+  'zen-fs-remotestoragejs': 'zen-fs-config/backends/remotestorage',
+  'zen-fs-webdav': 'zen-fs-config/backends/webdav',
+};
+
+/**
  * Lazily import an optional backend package, script-mode friendly.
  *
  * Resolution order:
@@ -558,64 +598,38 @@ async function importOptionalBackend(pkg: string): Promise<any> {
       if (g) return g;
     }
     return mod;
-  } catch {
+  } catch (err) {
     // Fall back to a UMD global only when a module import is impossible
-    // (no-build <script> environments that loaded the UMD bundle).
+    // (no-build <script> environments that loaded the UMD bundle). A bundler
+    // reached this branch for a *different* reason: it saw a runtime-computed
+    // `import(pkg)` it could not statically resolve, so the browser rejects the
+    // bare specifier at runtime. Keep the original error so the two cases stay
+    // distinguishable instead of being flattened into "package not installed".
     const g = fromGlobal();
     if (g) return g;
-    const globalHint = candidates?.length
-      ? `, or load its UMD bundle via <script src=".../${pkg}.js"> (exposes global "${candidates[0]}")`
-      : '';
+    const globalName = candidates?.[0];
+    const entry = OPTIONAL_BACKEND_SUBPATHS[pkg];
+    const hints = [
+      entry
+        ? `bundler/import-map host: import "${entry}" once before the first createBackend() so the package is statically resolvable, ` +
+          `or load its UMD bundle (global "${globalName}")`
+        : `bundler/import-map host: register this backend yourself, or load its UMD bundle`,
+      `package genuinely missing: npm install ${pkg}`,
+    ];
+    const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Backend package "${pkg}" is not available. ` +
-      `In a bundler/import-map environment run: npm install ${pkg}${globalHint}.`,
+      `Hints — ${hints.join('; ')}. ` +
+      `Underlying error: ${detail}`,
+      { cause: err },
     );
   }
 }
 
-registerBackend('GitHub', async (options) => {
-  const _gh = await importOptionalBackend('zen-fs-github');
-  const Github = _gh?.Github ?? _gh?.default;
-  if (typeof Github !== 'function') {
-    throw new Error(
-      `Backend package "zen-fs-github" loaded, but its Github export is not a constructor ` +
-      `(typeof=${typeof Github}). Load its UMD bundle so it exposes the global "ZenFSGitHub".`,
-    );
-  }
-  const backend = await wrapZenFSFileSystem({
-    backend: Github,
-    token: options.token,
-    owner: options.owner,
-    repo: options.repo,
-    branch: options.branch,
-    baseUrl: options.baseUrl || undefined,
-  });
+/** Loader that resolves to an optional backend package's module namespace. */
+export type BackendModuleLoader = () => Promise<any>;
 
-  // shouldSync: detect remote changes via Git tree SHA (cross-session cached)
-  const { owner, repo, branch = 'main', token, baseUrl = 'https://api.github.com' } = options as Record<string, string>;
-  const cacheKey = `zen-fs-github-sync:${owner}/${repo}/${branch}`;
-  (backend as any).shouldSync = async (): Promise<boolean> => {
-    try {
-      const headers: Record<string, string> = { Accept: 'application/vnd.github.v3+json' };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
-      const base = String(baseUrl).replace(/\/$/, '');
-      const branchRes = await (globalThis as any).fetch(`${base}/repos/${owner}/${repo}/branches/${branch}`, { headers });
-      if (!branchRes.ok) return true;
-      const commitSha = (await branchRes.json())?.commit?.sha;
-      if (!commitSha) return true;
-      const commitRes = await (globalThis as any).fetch(`${base}/repos/${owner}/${repo}/git/commits/${commitSha}`, { headers });
-      if (!commitRes.ok) return true;
-      const treeSha = (await commitRes.json())?.tree?.sha;
-      if (!treeSha) return true;
-      const cached = _cacheGet(cacheKey);
-      if (cached === treeSha) return false;
-      _cacheSet(cacheKey, treeSha);
-      return true;
-    } catch { return true; }
-  };
-
-  return backend;
-}, {
+export const GITHUB_BACKEND_METADATA: BackendMetadata = {
   type: 'GitHub',
   label: 'GitHub',
   icon: '🐙',
@@ -631,31 +645,71 @@ registerBackend('GitHub', async (options) => {
   // identity = the Git repo location (token is auth, but included so that
   // same-repo different-credential backends are still treated as distinct)
   identityFields: ['owner', 'repo', 'branch', 'baseUrl'],
-});
+};
 
-registerBackend('Gitee', async (options) => {
-  const _gt = await importOptionalBackend('zen-fs-gitee');
-  const Gitee = _gt?.Gitee ?? _gt?.default;
-  // zen-fs-gitee 的 Gitee 导出是「后端描述符对象」(含 name/options/isAvailable/create)，
-  // 不是类构造器；@zenfs/core 的 resolveMountConfig 直接接受描述符，故 backend 传描述符本身。
-  // 兼容两种形态：描述符(object 且含 .create) 或 旧式构造器(function)。
-  if (!Gitee || (typeof Gitee !== 'function' && typeof Gitee.create !== 'function')) {
-    throw new Error(
-      `Backend package "zen-fs-gitee" loaded, but its Gitee export is not a usable backend ` +
-      `(typeof=${typeof Gitee}). Load its UMD bundle so it exposes the global "ZenFSGitee".`,
-    );
-  }
-  // GiteeFS has built-in shouldSync() + getRevision() that wrapZenFSFileSystem
-  // auto-passthrough; its caches are persisted to IndexedDB internally.
-  return wrapZenFSFileSystem({
-    backend: Gitee,
-    token: options.token,
-    owner: options.owner,
-    repo: options.repo,
-    branch: options.branch,
-    baseUrl: options.baseUrl || undefined,
-  });
-}, {
+/**
+ * Register the GitHub backend.
+ *
+ * `getModule` decides HOW the package is reached:
+ *  - default: `importOptionalBackend` (UMD global → runtime `import(pkg)`), correct
+ *    for no-build <script> hosts;
+ *  - bundler hosts must pass a STATIC loader (`() => import('zen-fs-github')`), or
+ *    simply `import 'zen-fs-config/backends/github'`, which does exactly that.
+ *
+ * Metadata always comes from this module, so a subpath entry never carries a
+ * second copy of the field/identity definitions.
+ */
+export function registerGithubBackend(
+  getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-github'),
+): void {
+  registerBackend('GitHub', async (options) => {
+    const _gh = await getModule();
+    const Github = _gh?.Github ?? _gh?.default;
+    if (typeof Github !== 'function') {
+      throw new Error(
+        `Backend package "zen-fs-github" loaded, but its Github export is not a constructor ` +
+        `(typeof=${typeof Github}). Load its UMD bundle so it exposes the global "ZenFSGitHub".`,
+      );
+    }
+    const backend = await wrapZenFSFileSystem({
+      backend: Github,
+      token: options.token,
+      owner: options.owner,
+      repo: options.repo,
+      branch: options.branch,
+      baseUrl: options.baseUrl || undefined,
+    });
+
+    // shouldSync: detect remote changes via Git tree SHA (cross-session cached)
+    const { owner, repo, branch = 'main', token, baseUrl = 'https://api.github.com' } = options as Record<string, string>;
+    const cacheKey = `zen-fs-github-sync:${owner}/${repo}/${branch}`;
+    (backend as any).shouldSync = async (): Promise<boolean> => {
+      try {
+        const headers: Record<string, string> = { Accept: 'application/vnd.github.v3+json' };
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        const base = String(baseUrl).replace(/\/$/, '');
+        const branchRes = await (globalThis as any).fetch(`${base}/repos/${owner}/${repo}/branches/${branch}`, { headers });
+        if (!branchRes.ok) return true;
+        const commitSha = (await branchRes.json())?.commit?.sha;
+        if (!commitSha) return true;
+        const commitRes = await (globalThis as any).fetch(`${base}/repos/${owner}/${repo}/git/commits/${commitSha}`, { headers });
+        if (!commitRes.ok) return true;
+        const treeSha = (await commitRes.json())?.tree?.sha;
+        if (!treeSha) return true;
+        const cached = _cacheGet(cacheKey);
+        if (cached === treeSha) return false;
+        _cacheSet(cacheKey, treeSha);
+        return true;
+      } catch { return true; }
+    };
+
+    return backend;
+  }, GITHUB_BACKEND_METADATA);
+}
+
+registerGithubBackend();
+
+export const GITEE_BACKEND_METADATA: BackendMetadata = {
   type: 'Gitee',
   label: 'Gitee',
   icon: '🦊',
@@ -670,7 +724,41 @@ registerBackend('Gitee', async (options) => {
   accountFields: ['token', 'owner', 'baseUrl'],
   // identity = the Git repo location
   identityFields: ['owner', 'repo', 'branch', 'baseUrl'],
-});
+};
+
+/**
+ * Register the Gitee backend. See `registerGithubBackend` for the `getModule`
+ * contract; bundler hosts should `import 'zen-fs-config/backends/gitee'`.
+ */
+export function registerGiteeBackend(
+  getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-gitee'),
+): void {
+  registerBackend('Gitee', async (options) => {
+    const _gt = await getModule();
+    const Gitee = _gt?.Gitee ?? _gt?.default;
+    // zen-fs-gitee 的 Gitee 导出是「后端描述符对象」(含 name/options/isAvailable/create)，
+    // 不是类构造器；@zenfs/core 的 resolveMountConfig 直接接受描述符，故 backend 传描述符本身。
+    // 兼容两种形态：描述符(object 且含 .create) 或 旧式构造器(function)。
+    if (!Gitee || (typeof Gitee !== 'function' && typeof Gitee.create !== 'function')) {
+      throw new Error(
+        `Backend package "zen-fs-gitee" loaded, but its Gitee export is not a usable backend ` +
+        `(typeof=${typeof Gitee}). Load its UMD bundle so it exposes the global "ZenFSGitee".`,
+      );
+    }
+    // GiteeFS has built-in shouldSync() + getRevision() that wrapZenFSFileSystem
+    // auto-passthrough; its caches are persisted to IndexedDB internally.
+    return wrapZenFSFileSystem({
+      backend: Gitee,
+      token: options.token,
+      owner: options.owner,
+      repo: options.repo,
+      branch: options.branch,
+      baseUrl: options.baseUrl || undefined,
+    });
+  }, GITEE_BACKEND_METADATA);
+}
+
+registerGiteeBackend();
 
 /**
  * RemoteStorage 的 href 既可能是完整存储 URL（https://storage.5apps.com/user），
@@ -712,30 +800,7 @@ async function resolveRemoteStorageHref(href: unknown): Promise<string> {
   return String(link.href).replace(/\/+$/, '');
 }
 
-registerBackend('RemoteStorage', async (options) => {
-  const _rs = await importOptionalBackend('zen-fs-remotestoragejs');
-  const RemoteStorageFileSystem =
-    _rs?.RemoteStorageFileSystem ??
-    _rs?.default ??
-    (typeof _rs === 'function' ? _rs : undefined);
-  if (typeof RemoteStorageFileSystem !== 'function') {
-    throw new Error(
-      `Backend package "zen-fs-remotestoragejs" loaded, but its RemoteStorageFileSystem ` +
-      `export is not a constructor (typeof=${typeof RemoteStorageFileSystem}). ` +
-      `Load its UMD bundle via <script src=".../zen-fs-remotestoragejs.global.js"> ` +
-      `so it exposes the global "ZenFSRemoteStorage".`,
-    );
-  }
-  // RemoteStorageFileSystem already implements the BackendInstance interface
-  // (getRevision via ETag, shouldSync via persisted ETag snapshot).
-  return new RemoteStorageFileSystem({
-    href: await resolveRemoteStorageHref(options.href),
-    token: options.token,
-    basePath: options.basePath || undefined,
-    preciseMtime: true,
-    persistCache: true,
-  });
-}, {
+export const REMOTESTORAGE_BACKEND_METADATA: BackendMetadata = {
   type: 'RemoteStorage',
   label: 'RemoteStorage',
   icon: '📡',
@@ -753,43 +818,45 @@ registerBackend('RemoteStorage', async (options) => {
   // RemoteStorage scope tokens can be `r` (e.g. `/app_data/:r`), which makes
   // pull-only mirroring safe: the token physically cannot write.
   accessModes: ['rw', 'ro'],
-});
+};
 
-registerBackend('WebDAV', async (options) => {
-  const _dav = await importOptionalBackend('zen-fs-webdav');
-  const SyncableWebDAVFS =
-    _dav?.SyncableWebDAVFS ??
-    _dav?.default?.SyncableWebDAVFS ??
-    (globalThis as any).ZenFSWebDAV?.SyncableWebDAVFS;
-  if (typeof SyncableWebDAVFS !== 'function') {
-    throw new Error(
-      `Backend package "zen-fs-webdav" loaded, but its SyncableWebDAVFS export is not a ` +
-      `constructor (typeof=${typeof SyncableWebDAVFS}). ` +
-      `Run: npm install zen-fs-webdav, or load its UMD bundle via ` +
-      `<script src=".../zen-fs-webdav.global.js"> so it exposes the global "ZenFSWebDAV".`,
-    );
-  }
-  // SyncableWebDAVFS implements SyncableFS, which is a superset of what
-  // BackendInstance needs.
-  const instance = new SyncableWebDAVFS({
-    baseUrl: options.baseUrl,
-    username: options.username,
-    password: options.password,
-    token: options.token,
-    headers: options.headers,
-    timeout: options.timeout,
-    preciseMtime: true,
-  });
-  // 旧「每文件 .mtime sidecar」的清理是 **opt-in**：它会递归扫描整棵树，
-  // 默认在每次连接时跑太贵。只有显式传 `purgeLegacyMtime: true` 才执行
-  // （其值会被迁移进新的每目录清单，不丢失已有的精确 mtime）。
-  if (options.purgeLegacyMtime === true) {
-    try {
-      await (instance as any).purgeLegacyMtimeSidecars({ root: options.basePath ?? '/' });
-    } catch { /* best effort — never block connecting */ }
-  }
-  return instance as unknown as BackendInstance;
-}, {
+/**
+ * Register the RemoteStorage backend. See `registerGithubBackend` for the
+ * `getModule` contract; bundler hosts should
+ * `import 'zen-fs-config/backends/remotestorage'`.
+ */
+export function registerRemoteStorageBackend(
+  getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-remotestoragejs'),
+): void {
+  registerBackend('RemoteStorage', async (options) => {
+    const _rs = await getModule();
+    const RemoteStorageFileSystem =
+      _rs?.RemoteStorageFileSystem ??
+      _rs?.default ??
+      (typeof _rs === 'function' ? _rs : undefined);
+    if (typeof RemoteStorageFileSystem !== 'function') {
+      throw new Error(
+        `Backend package "zen-fs-remotestoragejs" loaded, but its RemoteStorageFileSystem ` +
+        `export is not a constructor (typeof=${typeof RemoteStorageFileSystem}). ` +
+        `Load its UMD bundle via <script src=".../zen-fs-remotestoragejs.global.js"> ` +
+        `so it exposes the global "ZenFSRemoteStorage".`,
+      );
+    }
+    // RemoteStorageFileSystem already implements the BackendInstance interface
+    // (getRevision via ETag, shouldSync via persisted ETag snapshot).
+    return new RemoteStorageFileSystem({
+      href: await resolveRemoteStorageHref(options.href),
+      token: options.token,
+      basePath: options.basePath || undefined,
+      preciseMtime: true,
+      persistCache: true,
+    });
+  }, REMOTESTORAGE_BACKEND_METADATA);
+}
+
+registerRemoteStorageBackend();
+
+export const WEBDAV_BACKEND_METADATA: BackendMetadata = {
   type: 'WebDAV',
   label: 'WebDAV',
   icon: '☁️',
@@ -811,4 +878,50 @@ registerBackend('WebDAV', async (options) => {
   // identity = the WebDAV endpoint. Credentials are auth, not location, so two
   // connections to the same URL are deduplicated as one replica.
   identityFields: ['baseUrl'],
-});
+};
+
+/**
+ * Register the WebDAV backend. See `registerGithubBackend` for the `getModule`
+ * contract; bundler hosts should `import 'zen-fs-config/backends/webdav'`.
+ */
+export function registerWebdavBackend(
+  getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-webdav'),
+): void {
+  registerBackend('WebDAV', async (options) => {
+    const _dav = await getModule();
+    const SyncableWebDAVFS =
+      _dav?.SyncableWebDAVFS ??
+      _dav?.default?.SyncableWebDAVFS ??
+      (globalThis as any).ZenFSWebDAV?.SyncableWebDAVFS;
+    if (typeof SyncableWebDAVFS !== 'function') {
+      throw new Error(
+        `Backend package "zen-fs-webdav" loaded, but its SyncableWebDAVFS export is not a ` +
+        `constructor (typeof=${typeof SyncableWebDAVFS}). ` +
+        `Run: npm install zen-fs-webdav, or load its UMD bundle via ` +
+        `<script src=".../zen-fs-webdav.global.js"> so it exposes the global "ZenFSWebDAV".`,
+      );
+    }
+    // SyncableWebDAVFS implements SyncableFS, which is a superset of what
+    // BackendInstance needs.
+    const instance = new SyncableWebDAVFS({
+      baseUrl: options.baseUrl,
+      username: options.username,
+      password: options.password,
+      token: options.token,
+      headers: options.headers,
+      timeout: options.timeout,
+      preciseMtime: true,
+    });
+    // 旧「每文件 .mtime sidecar」的清理是 **opt-in**：它会递归扫描整棵树，
+    // 默认在每次连接时跑太贵。只有显式传 `purgeLegacyMtime: true` 才执行
+    // （其值会被迁移进新的每目录清单，不丢失已有的精确 mtime）。
+    if (options.purgeLegacyMtime === true) {
+      try {
+        await (instance as any).purgeLegacyMtimeSidecars({ root: options.basePath ?? '/' });
+      } catch { /* best effort — never block connecting */ }
+    }
+    return instance as unknown as BackendInstance;
+  }, WEBDAV_BACKEND_METADATA);
+}
+
+registerWebdavBackend();

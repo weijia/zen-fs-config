@@ -84,6 +84,35 @@ Global build → global variable mapping:
 
 `zen-fs-config` auto-detects these globals (`window.ZenFSGitee` / `window.ZenFSGitHub` / `window.ZenFSRemoteStorage`) and uses them directly, skipping the bare `import()`. Because all three packages declare a `browser`/`unpkg` field, a bare package URL (e.g. `https://unpkg.com/zen-fs-github`) also returns the global build — so you may shorten the three `<script>` lines to bare URLs if you prefer.
 
+## Cloud backends in a bundler (Vite / Rollup / webpack)
+
+The core loads cloud backends through a **variable** `import(pkg)` (`pkg` is decided at runtime from `type: 'Gitee'` etc.). Bundlers cannot resolve a variable specifier, so in a Vite/webpack app this either throws `TypeError: Failed to resolve module specifier` or silently degrades into `import("zen-fs-gitee?import")`. The failure is caught and rethrown as:
+
+> `Backend package "zen-fs-gitee" is not available...`
+
+That error means *"the bundler could not resolve this at build time"*, **not** "the package is missing from node_modules".
+
+Each cloud backend therefore has an **opt-in subpath entry** whose body is a single *literal* `import()`. Import it once in your app entry (or anywhere that runs before the first `createBackend()` / `connect()` / `initStorage()`), and the backend becomes resolvable while everything else still stays optional:
+
+```js
+// src/main.js — before app startup
+import 'zen-fs-config/backends/gitee'         // → zen-fs-gitee
+import 'zen-fs-config/backends/github'        // → zen-fs-github
+import 'zen-fs-config/backends/webdav'        // → zen-fs-webdav
+import 'zen-fs-config/backends/remotestorage' // → zen-fs-remotestoragejs
+```
+
+Notes:
+- Importing an entry does **not** duplicate the registry: all entries share one chunk with the main entry, so the backend map stays single-instance, and the package itself is still code-split (only fetched when the backend is first used).
+- The backend metadata (options schema, identity/account fields) always comes from the library — hosts should not re-declare it.
+- If you prefer to own the registration, the same entries work with an injected loader:
+  ```js
+  import { registerGiteeBackend } from 'zen-fs-config';
+  registerGiteeBackend(() => import('zen-fs-gitee')); // literal on your side
+  ```
+- An import map (`"zen-fs-gitee": "/vendor/zen-fs-gitee.js"`) also fixes the variable import, but requires a served file plus a `<script type="importmap">` in every HTML entry.
+- `<script>`-only pages keep using the UMD globals described above — unchanged.
+
 ## Quick Start
 
 ### 1. Initialize (zero-configuration)
@@ -326,17 +355,26 @@ zen-fs-config bundles two built-in backends (no install needed):
 - **IndexedDB** — local primary backend (based on `@zenfs/dom`)
 - **InMemory** — in-memory backend (based on `@zenfs/core`), useful for testing
 
-Three **cloud backend types are pre-registered by the core** (lazy-loaded on first use): `GitHub` (`zen-fs-github`), `Gitee` (`zen-fs-gitee`), and `RemoteStorage` (`zen-fs-remotestoragejs`). You do **not** need to call `registerBackend` for them — just install the matching package (see Installation) and pass `type: 'Gitee'`, etc. to `addBackend`/`connect`. `registerBackend` is only needed to add a *fully custom* backend or to override a built-in registration:
+Three **cloud backend types are pre-registered by the core** (lazy-loaded on first use): `GitHub` (`zen-fs-github`), `Gitee` (`zen-fs-gitee`), `RemoteStorage` (`zen-fs-remotestoragejs`), plus `WebDAV` (`zen-fs-webdav`). You do **not** need to call `registerBackend` for them — install the matching package (see Installation), then in a bundler app import the matching subpath entry (see "Cloud backends in a bundler") and pass `type: 'Gitee'`, etc. to `addBackend`/`connect`. `registerBackend` is only needed to add a *fully custom* backend or to override a built-in registration — and when overriding, write a **literal** `import()`, because a variable specifier is exactly what bundlers cannot resolve:
 
 ```typescript
 import { registerBackend } from 'zen-fs-config';
 
 // Example: override the built-in Gitee registration with a custom factory
 registerBackend('Gitee', async (options) => {
-  const { Gitee } = await import('zen-fs-gitee');
+  const { Gitee } = await import('zen-fs-gitee'); // literal specifier — bundler can see it
   return Gitee.create(options);
 });
 ```
+
+Prefer the narrower helper when you only want to supply the loader — metadata stays owned by the library:
+
+```typescript
+import { registerGiteeBackend } from 'zen-fs-config';
+registerGiteeBackend(() => import('zen-fs-gitee'));
+```
+
+Available helpers: `registerGiteeBackend`, `registerGithubBackend`, `registerRemoteStorageBackend`, `registerWebdavBackend`. Each accepts an optional loader; without it the built-in lazy loader is used, which still supports UMD globals in `<script>` pages.
 
 ## Architecture
 

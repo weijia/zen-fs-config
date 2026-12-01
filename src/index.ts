@@ -105,6 +105,22 @@ export type {
 export { registerBackend, unregisterBackend, createBackend, hasBackend, listBackends, getBackendMetadata, listBackendMetadata, getAccountFields, mergeAccountFields, stripAccountFields, backendSupportsAccessMode, wrapZenFSFileSystem } from './backend-registry';
 export type { BackendFactory, BackendInstance, BackendMetadata, BackendParamDef } from './backend-registry';
 
+// 可选后端的注册函数 + 规范元数据。
+// 打包宿主可以调用 `registerGiteeBackend(() => import('zen-fs-gitee'))` 自行接入，
+// 或直接 `import 'zen-fs-config/backends/gitee'`（内部就是同一件事）；
+// 元数据从这里导出，保证宿主不会另抄一份字段 / identityFields。
+export {
+  registerGithubBackend,
+  registerGiteeBackend,
+  registerRemoteStorageBackend,
+  registerWebdavBackend,
+  GITHUB_BACKEND_METADATA,
+  GITEE_BACKEND_METADATA,
+  REMOTESTORAGE_BACKEND_METADATA,
+  WEBDAV_BACKEND_METADATA,
+} from './backend-registry';
+export type { BackendModuleLoader } from './backend-registry';
+
 // Serializers
 export { createSerializerChain, configKeyToFilePath, getExtension } from './serializer';
 

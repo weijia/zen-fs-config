@@ -11,6 +11,22 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",
       "require": "./dist/index.js"
+    },
+    "./backends/gitee": {
+      "types": "./dist/backends/gitee.d.mts",
+      "import": "./dist/backends/gitee.mjs"
+    },
+    "./backends/github": {
+      "types": "./dist/backends/github.d.mts",
+      "import": "./dist/backends/github.mjs"
+    },
+    "./backends/remotestorage": {
+      "types": "./dist/backends/remotestorage.d.mts",
+      "import": "./dist/backends/remotestorage.mjs"
+    },
+    "./backends/webdav": {
+      "types": "./dist/backends/webdav.d.mts",
+      "import": "./dist/backends/webdav.mjs"
     }
   },
   "files": [
@@ -49,10 +65,10 @@
     "@zenfs/core": ">=2.3.0",
     "@zenfs/dom": ">=1.0.0",
     "zen-fs-cache": ">=1.0.0",
-    "zen-fs-sync": ">=0.4.18",
-    "zen-fs-github": "*",
     "zen-fs-gitee": "*",
+    "zen-fs-github": "*",
     "zen-fs-remotestoragejs": "*",
+    "zen-fs-sync": ">=0.4.18",
     "zen-fs-webdav": "*"
   },
   "dependencies": {
@@ -85,6 +101,10 @@
     "typescript": "^5.9.3",
     "vitest": "^1.6.1",
     "zen-fs-cache": "^1.0.6",
-    "zen-fs-sync": "^0.4.18"
+    "zen-fs-gitee": "^1.2.42",
+    "zen-fs-github": "^1.1.3",
+    "zen-fs-remotestoragejs": "^1.3.27",
+    "zen-fs-sync": "^0.4.18",
+    "zen-fs-webdav": "^0.1.7"
   }
 }

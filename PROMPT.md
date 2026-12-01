@@ -232,7 +232,8 @@ registerBackend('GitHub', async (options) => {
 
 GiteeFS 已内置实现 `getRevision()` 钩子（返回 Git blob SHA，零网络往返）和 `shouldSync()` 钩子（通过 `getLatestCommitSha()` 检测远端 commit 变更），并自动将 `shaCache`、`contentCache`、`mtimeCache`、`lastCommitSha` 持久化到 IndexedDB，实现跨会话热启动。`wrapZenFSFileSystem` 会自动透传 `shouldSync`，无需手动实现。
 
-**注册**：
+**注册**：库已内置注册，打包宿主只需在应用入口写一句 `import 'zen-fs-config/backends/gitee'`。下面的手写 `registerBackend` 仅用于自定义工厂的场景：
+
 ```typescript
 import { registerBackend, wrapZenFSFileSystem } from 'zen-fs-config';
 

@@ -81,6 +81,31 @@ npm install zen-fs-remotestoragejs # RemoteStorage 副本
 
 `zen-fs-config` 会自动识别这些全局变量（`window.ZenFSGitee` / `window.ZenFSGitHub` / `window.ZenFSRemoteStorage`）并直接使用，跳过裸 `import()`。由于三个包都声明了 `browser`/`unpkg` 字段，裸包名 URL（如 `https://unpkg.com/zen-fs-github`）同样会返回全局构建——如果你愿意，也可以把前面三行 `<script>` 简写成裸 URL。
 
+## 打包环境（Vite / Rollup / webpack）里怎么接云后端
+
+核心是通过**运行时变量**调用 `import(pkg)` 加载云后端的（`pkg` 由 `type: 'Gitee'` 等决定）。打包器无法静态解析变量形式，于是要么抛 `TypeError: Failed to resolve module specifier`，要么被改写成 `import("zen-fs-gitee?import")`。这个失败被捕获后统一重抛成：
+
+> `Backend package "zen-fs-gitee" is not available...`
+
+这句话的含义是**「打包时没能解析到」**，并**不是**「node_modules 里没装」。
+
+因此每个云后端都提供了一个可选的**子路径入口**，入口里是唯一一句**字面量** `import()`。在应用入口（或任何早于首次 `createBackend()` / `connect()` / `initStorage()` 执行的位置）引入一次即可，其余部分依旧保持可选：
+
+```js
+// src/main.js —— 在应用启动之前
+import 'zen-fs-config/backends/gitee'         // → zen-fs-gitee
+import 'zen-fs-config/backends/github'        // → zen-fs-github
+import 'zen-fs-config/backends/webdav'        // → zen-fs-webdav
+import 'zen-fs-config/backends/remotestorage' // → zen-fs-remotestoragejs
+```
+
+说明：
+- 引入入口**不会**产生第二份注册表：所有入口与主入口共享同一个 chunk，后端列表仍是单实例；后端包本身依旧按需分包（首次使用时才下载）。
+- 后端的元数据（参数 schema、identity/account 字段）始终由库提供，宿主不要另抄一份。
+- 如果你想自己掌控注册：`import { registerGiteeBackend } from 'zen-fs-config'; registerGiteeBackend(() => import('zen-fs-gitee'));`（字面量写在你这一侧）。
+- import map（`"zen-fs-gitee": "/vendor/zen-fs-gitee.js"`）也能解决变量 import，但需要额外提供可访问的文件，并在每个 HTML 入口加 `<script type="importmap">`。
+- 纯 `<script>` 页面继续用上面那套 UMD 全局变量，行为不变。
+
 ## 快速开始
 
 ### 1. 初始化（零参数）
@@ -287,7 +312,32 @@ zen-fs-config 内置两个后端（无需安装）：
 - **IndexedDB** — 本地主后端（基于 `@zenfs/dom`）
 - **InMemory** — 内存后端（基于 `@zenfs/core`），用于测试
 
-另有三种**云后端类型由核心预注册**（首次使用时懒加载）：`GitHub`（`zen-fs-github`）、`Gitee`（`zen-fs-gitee`）、`RemoteStorage`（`zen-fs-remotestoragejs`）。你**无需**为它们调用 `registerBackend`——只需先安装对应包（见「安装」），再把 `type: 'Gitee'` 等传给 `addBackend`/`connect` 即可。`registerBackend` 仅在你需要新增**完全自定义**的后端或覆盖内置注册时才用到：
+另有四种**云后端类型由核心预注册**（首次使用时懒加载）：`GitHub`（`zen-fs-github`）、`Gitee`（`zen-fs-gitee`）、`RemoteStorage`（`zen-fs-remotestoragejs`）、`WebDAV`（`zen-fs-webdav`）。你**无需**为它们调用 `registerBackend`——安装对应包（见「安装」）后，在打包环境里再引入对应的子路径入口（见上文「打包环境里怎么接云后端」），然后把 `type: 'Gitee'` 等传给 `addBackend`/`connect` 即可。`registerBackend` 仅在你需要新增**完全自定义**的后端或覆盖内置注册时才用到——覆盖时请写字面量 `import()`，因为变量形式正是打包器解析不了的那种写法：
+
+```typescript
+import { registerBackend } from 'zen-fs-config';
+
+// 示例：用自定义工厂覆盖内置的 Gitee 注册
+registerBackend('Gitee', async (options) => {
+  const { Gitee } = await import('zen-fs-gitee'); // 字面量，打包器可见
+  return Gitee.create(options);
+});
+
+// 示例：新增一个自定义后端（如 S3）
+registerBackend('S3Bucket', async (options) => {
+  const { S3Bucket } = await import('@zenfs/core');
+  return S3Bucket.create(options);
+});
+```
+
+如果你只是想换个加载方式、不想接管元数据，用更窄的 helper：
+
+```typescript
+import { registerGiteeBackend } from 'zen-fs-config';
+registerGiteeBackend(() => import('zen-fs-gitee'));
+```
+
+可用的 helper：`registerGiteeBackend`、`registerGithubBackend`、`registerRemoteStorageBackend`、`registerWebdavBackend`，都接受可选的 loader 参数；不传则沿用内置懒加载（`<script>` 页面的 UMD 全局回退依然有效）。
 
 ```typescript
 import { registerBackend } from 'zen-fs-config';
