@@ -4,6 +4,7 @@ import {
   listBackends,
   getBackendMetadata,
   createBackend,
+  registerWebdavBackend,
 } from '../backend-registry';
 
 /**
@@ -40,11 +41,23 @@ describe('WebDAV core pre-registration', () => {
     expect(meta?.identityFields).toEqual(['baseUrl']);
   });
 
-  it('FR6.4: missing zen-fs-webdav package yields a clear install hint', async () => {
-    // 本测试环境下 zen-fs-webdav 未安装，createBackend 应当抛出可操作的错误信息
-    await expect(
-      createBackend({ type: 'WebDAV', options: { baseUrl: 'https://dav.example.com/' } }),
-    ).rejects.toThrow(/zen-fs-webdav/);
+  it('FR6.4: unloadable zen-fs-webdav yields a clear hint (incl. bundler subpath)', async () => {
+    // 本仓库开发依赖里装了 zen-fs-webdav，因此这里用「loader 必然失败」来模拟
+    // 未安装 / 打包器解析失败两种情况：错误信息必须点名包名并给出可操作建议。
+    registerWebdavBackend(async () => {
+      throw new TypeError('Failed to resolve module specifier "zen-fs-webdav"');
+    });
+    try {
+      await expect(
+        createBackend({ type: 'WebDAV', options: { baseUrl: 'https://dav.example.com/' } }),
+      ).rejects.toThrow(/zen-fs-webdav/);
+      await expect(
+        createBackend({ type: 'WebDAV', options: { baseUrl: 'https://dav.example.com/' } }),
+      ).rejects.toThrow(/zen-fs-config\/backends\/webdav/);
+    } finally {
+      // 还原内置懒加载，避免污染同进程内的其它用例
+      registerWebdavBackend();
+    }
   });
 
   it('FR6.4b: other backends remain unaffected', () => {

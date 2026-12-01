@@ -607,22 +607,49 @@ async function importOptionalBackend(pkg: string): Promise<any> {
     // distinguishable instead of being flattened into "package not installed".
     const g = fromGlobal();
     if (g) return g;
-    const globalName = candidates?.[0];
-    const entry = OPTIONAL_BACKEND_SUBPATHS[pkg];
-    const hints = [
-      entry
-        ? `bundler/import-map host: import "${entry}" once before the first createBackend() so the package is statically resolvable, ` +
-          `or load its UMD bundle (global "${globalName}")`
-        : `bundler/import-map host: register this backend yourself, or load its UMD bundle`,
-      `package genuinely missing: npm install ${pkg}`,
-    ];
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `Backend package "${pkg}" is not available. ` +
-      `Hints — ${hints.join('; ')}. ` +
-      `Underlying error: ${detail}`,
-      { cause: err },
-    );
+    throw backendUnavailableError(pkg, err);
+  }
+}
+
+/**
+ * Build the single "package could not be loaded" error. Both the built-in lazy
+ * loader and host-injected loaders funnel through this, so a bundler host always
+ * gets the same actionable hint instead of a bare `Failed to resolve module
+ * specifier`.
+ */
+function backendUnavailableError(pkg: string, err: unknown): Error {
+  // Already wrapped (the built-in loader throws this very error).
+  if (err instanceof Error && err.message.startsWith(`Backend package "${pkg}" is not available`)) {
+    return err;
+  }
+  const globalName = OPTIONAL_BACKEND_GLOBALS[pkg]?.[0];
+  const entry = OPTIONAL_BACKEND_SUBPATHS[pkg];
+  const hints = [
+    entry
+      ? `bundler/import-map host: import "${entry}" once before the first createBackend() so the package is statically resolvable, ` +
+        `or load its UMD bundle (global "${globalName}")`
+      : `bundler/import-map host: register this backend yourself, or load its UMD bundle`,
+    `package genuinely missing: npm install ${pkg}`,
+  ];
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(
+    `Backend package "${pkg}" is not available. ` +
+    `Hints — ${hints.join('; ')}. ` +
+    `Underlying error: ${detail}`,
+    { cause: err },
+  );
+}
+
+/**
+ * Run a backend loader (built-in or host-injected) and normalise failures.
+ * Only the *load* step is wrapped: once the module is in hand, errors raised by
+ * the backend itself (401, bad URL, ...) must surface untouched.
+ */
+async function loadOptionalModule(pkg: string, getModule: BackendModuleLoader): Promise<any> {
+  try {
+    return await getModule();
+  } catch (err) {
+    throw backendUnavailableError(pkg, err);
   }
 }
 
@@ -663,7 +690,7 @@ export function registerGithubBackend(
   getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-github'),
 ): void {
   registerBackend('GitHub', async (options) => {
-    const _gh = await getModule();
+    const _gh = await loadOptionalModule('zen-fs-github', getModule);
     const Github = _gh?.Github ?? _gh?.default;
     if (typeof Github !== 'function') {
       throw new Error(
@@ -734,7 +761,7 @@ export function registerGiteeBackend(
   getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-gitee'),
 ): void {
   registerBackend('Gitee', async (options) => {
-    const _gt = await getModule();
+    const _gt = await loadOptionalModule('zen-fs-gitee', getModule);
     const Gitee = _gt?.Gitee ?? _gt?.default;
     // zen-fs-gitee 的 Gitee 导出是「后端描述符对象」(含 name/options/isAvailable/create)，
     // 不是类构造器；@zenfs/core 的 resolveMountConfig 直接接受描述符，故 backend 传描述符本身。
@@ -829,7 +856,7 @@ export function registerRemoteStorageBackend(
   getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-remotestoragejs'),
 ): void {
   registerBackend('RemoteStorage', async (options) => {
-    const _rs = await getModule();
+    const _rs = await loadOptionalModule('zen-fs-remotestoragejs', getModule);
     const RemoteStorageFileSystem =
       _rs?.RemoteStorageFileSystem ??
       _rs?.default ??
@@ -888,7 +915,7 @@ export function registerWebdavBackend(
   getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-webdav'),
 ): void {
   registerBackend('WebDAV', async (options) => {
-    const _dav = await getModule();
+    const _dav = await loadOptionalModule('zen-fs-webdav', getModule);
     const SyncableWebDAVFS =
       _dav?.SyncableWebDAVFS ??
       _dav?.default?.SyncableWebDAVFS ??
