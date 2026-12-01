@@ -121,6 +121,7 @@ import 'zen-fs-config/backends/remotestorage' // → zen-fs-remotestoragejs
 ```
 
 Notes:
+- **If your host lets users pick the backend type in the UI, import all four entries.** The registry only knows the backends whose entry you imported. Skip one (say you imported gitee + webdav only) and the moment a user selects the missing one (e.g. RemoteStorage) it fails at runtime with the *same* `Backend package "zen-fs-remotestoragejs" is not available` message — indistinguishable from "the package isn't installed", which sends debugging in the wrong direction. The entries themselves cost almost nothing: the backend package still lives in its own lazy chunk and is never downloaded unless that backend is used.
 - Importing an entry does **not** duplicate the registry: all entries share one chunk with the main entry, so the backend map stays single-instance, and the package itself is still code-split (only fetched when the backend is first used).
 - The backend metadata (options schema, identity/account fields) always comes from the library — hosts should not re-declare it.
 - If you prefer to own the registration, the same entries work with an injected loader:

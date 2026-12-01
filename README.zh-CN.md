@@ -117,6 +117,7 @@ import 'zen-fs-config/backends/remotestorage' // → zen-fs-remotestoragejs
 ```
 
 说明：
+- **宿主如果让用户在界面上选后端类型，就把四个入口全引一遍。** 注册表里只有你引过的入口对应的后端；少引一个（例如只引了 gitee + webdav），用户一旦切到没引的那个（比如 RemoteStorage），运行时报的错和「包没装」长得一模一样（同样是 `Backend package "zen-fs-remotestoragejs" is not available`），排查很容易走偏。入口本身几乎没成本——后端包仍是独立的懒加载 chunk，没选到的后端不会下载。
 - 引入入口**不会**产生第二份注册表：所有入口与主入口共享同一个 chunk，后端列表仍是单实例；后端包本身依旧按需分包（首次使用时才下载）。
 - 后端的元数据（参数 schema、identity/account 字段）始终由库提供，宿主不要另抄一份。
 - 如果你想自己掌控注册：`import { registerGiteeBackend } from 'zen-fs-config'; registerGiteeBackend(() => import('zen-fs-gitee'));`（字面量写在你这一侧）。
