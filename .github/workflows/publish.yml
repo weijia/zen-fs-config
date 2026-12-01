@@ -58,7 +58,19 @@ jobs:
 
       - name: Publish to npm
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          # 版本号以 package.json 为准：workflow_dispatch 触发时 GITHUB_REF_NAME 是
+          # 分支名（main），拿 tag 名当版本会让判重永远 404、然后撞
+          # "cannot publish over previously published versions"。
+          VERSION="$(node -p "require('./package.json').version")"
+          echo "package version: ${VERSION}"
+          # tag 触发时必须与 tag 一致，避免打了 v0.12.0 却发了 0.11.0
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "${TAG_VERSION}" != "${VERSION}" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} != package.json version ${VERSION}"
+              exit 1
+            fi
+          fi
           # 不能用 `npm view` 判重：npm 12 对不存在的版本也会以 0 退出，
           # 于是每次都走 skip 分支、npm 上永远没有新版本。
           # 直接看 registry 的 HTTP 状态：200 已发布，404 未发布。
