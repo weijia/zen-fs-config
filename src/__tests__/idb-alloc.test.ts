@@ -1,7 +1,10 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 
-import { INO_BLOCK, attachAllocId, openStoreDb } from '../idb-alloc';
+import { INO_BLOCK, attachAllocId, openStoreDb, withAllocId } from '../idb-alloc';
+
+// 运行时由 fake-indexeddb/auto 注入；本包 tsconfig 不含 DOM lib，这里只补类型。
+declare const indexedDB: any;
 
 function deleteDb(name: string): Promise<void> {
   return new Promise((resolve) => {
@@ -89,5 +92,23 @@ describe('idb-alloc: StoreFS inode 发号', () => {
 
     for (let i = 0; i < INO_BLOCK / 2 - 1; i++) allocId();
     expect(() => allocId()).toThrow(/号段已用尽/);
+  });
+
+  it('删库时连接主动让路，deleteDatabase 不会被 blocked', async () => {
+    const name = 'alloc-versionchange';
+    await deleteDb(name);
+    await deleteDb(`${name}__ino`);
+
+    const { IndexedDB } = await import('@zenfs/dom');
+    const backend = withAllocId(IndexedDB as any);
+    await backend.create({ storeName: name, disableAsyncCache: true });
+
+    const outcome = await new Promise<string>((resolve) => {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = () => resolve('success');
+      req.onerror = () => resolve('error');
+      req.onblocked = () => resolve('blocked');
+    });
+    expect(outcome).toBe('success');
   });
 });

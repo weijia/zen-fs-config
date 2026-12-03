@@ -76,8 +76,7 @@ export function openStoreDb(name: string): Promise<any> {
   })
 }
 
-/** 打开存放 ino 高水位的 meta 库（独立库，避免污染 StoreFS 的 key 空间）。 */
-function openMetaDb(name: string): Promise<any> {
+/** 打开存放 ino 高水位的 meta 库（独立库，避免污染 StoreFS 的 key 空间）。 */function openMetaDb(name: string): Promise<any> {
   const factory = idbFactory()
   if (!factory) return Promise.reject(new Error('IndexedDB is not available'))
   return new Promise((resolve, reject) => {
@@ -152,6 +151,16 @@ export function withAllocId(base: any): any {
       // 打开前先修复解不开的目录槽，保证 `_populate` 能走完（原有行为）。
       await repairIndexedDBStore(storeName)
       const db = await openStoreDb(storeName)
+      // 删库请求（deleteDataGroupLocalStore / DevTools 删除）到来时让路：
+      // 不注册这个钩子，页面内持有的连接会让 deleteDatabase 永远 blocked，
+      // 清缓存就只能靠关标签页。
+      db.onversionchange = () => {
+        try {
+          db.close()
+        } catch {
+          /* ignore */
+        }
+      }
       const { IndexedDBStore } = await import('@zenfs/dom')
       const store: any = new (IndexedDBStore as any)(db)
       await attachAllocId(store, storeName, db)
