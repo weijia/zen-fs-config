@@ -19,6 +19,7 @@
 
 import type { BackendDescriptor } from './types';
 import { withAllocId } from './idb-alloc';
+import { traceWrite } from './write-trace';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -283,9 +284,27 @@ export function stripAccountFields(
 // instead of reimplementing the Node.js-style API bridge.
 // ---------------------------------------------------------------------------
 
-export async function wrapZenFSFileSystem(config: any): Promise<BackendInstance> {
+export async function wrapZenFSFileSystem(config: any, label?: string): Promise<BackendInstance> {
   const zenfs = await import('@zenfs/core');
   const isolatedFS = await zenfs.resolveMountConfig(config);
+
+  // 后端标识，只用于 write-trace：优先显式 label，其次从 config 里最像「身份」的
+  // 字段推断（Gitee 的 owner/repo、IndexedDB 的 storeName、InMemory 的 label）。
+  // 有了它，一行日志就能区分「本地库」和「哪个远端仓库」。
+  const backendLabel: string = (() => {
+    if (label) return label;
+    const c: any = config ?? {};
+    const hints: unknown[] = [
+      c.owner && c.repo ? `${c.owner}/${c.repo}` : null,
+      c.storeName,
+      c.label,
+      c.name,
+    ];
+    for (const hint of hints) {
+      if (typeof hint === 'string' && hint.trim()) return hint.trim();
+    }
+    return 'backend';
+  })();
 
   // --- onChange 推送：本地写入时通知 sync 引擎 ---
   let changeCallback: (() => void) | null = null;
@@ -341,6 +360,7 @@ export async function wrapZenFSFileSystem(config: any): Promise<BackendInstance>
           ? data
           : new TextEncoder().encode(data);
       const bytes = new Uint8Array(source);
+      traceWrite(backendLabel, 'writeFile', path, bytes, _options?.mtime);
       await runExclusive(path, async () => {
         // Ensure parent dir exists
         const parts = path.split('/').filter(Boolean);
@@ -418,8 +438,12 @@ export async function wrapZenFSFileSystem(config: any): Promise<BackendInstance>
 
   // 透传 writeFileWithMtime（如底层 ZenFS FS 实现了此方法）
   if (typeof (isolatedFS as any).writeFileWithMtime === 'function') {
-    (backend as any).writeFileWithMtime = (path: string, data: string | Uint8Array, mtimeMs: number) =>
-      (isolatedFS as any).writeFileWithMtime(path, data, mtimeMs);
+    (backend as any).writeFileWithMtime = (path: string, data: string | Uint8Array, mtimeMs: number) => {
+      // 这条路径绕过了上面的 writeFile（直接落到后端原生实现），所以单独打点，
+      // 否则「保留 mtime 的远端写入」在 write-trace 里会整段消失。
+      traceWrite(backendLabel, 'writeFileWithMtime', path, data, mtimeMs);
+      return (isolatedFS as any).writeFileWithMtime(path, data, mtimeMs);
+    };
   }
 
   // 透传 shouldSync（如底层 ZenFS FS 实现了此方法）。
