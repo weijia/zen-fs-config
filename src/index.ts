@@ -105,6 +105,10 @@ export type {
 export { registerBackend, unregisterBackend, createBackend, hasBackend, listBackends, getBackendMetadata, listBackendMetadata, getAccountFields, mergeAccountFields, stripAccountFields, backendSupportsAccessMode, wrapZenFSFileSystem } from './backend-registry';
 export type { BackendFactory, BackendInstance, BackendMetadata, BackendParamDef } from './backend-registry';
 
+// inode 发号防护：给 IndexedDB（或任何基于 StoreFS 的 store）补上官方 `allocId` 钩子，
+// 避免 `_populate` 中断后靠 max(_paths)+2 推导导致的 inode 撞号。
+export { withAllocId, attachAllocId, openStoreDb, INO_BLOCK } from './idb-alloc';
+
 // 可选后端的注册函数 + 规范元数据。
 // 打包宿主可以调用 `registerGiteeBackend(() => import('zen-fs-gitee'))` 自行接入，
 // 或直接 `import 'zen-fs-config/backends/gitee'`（内部就是同一件事）；

@@ -18,7 +18,7 @@
  */
 
 import type { BackendDescriptor } from './types';
-import { repairIndexedDBStore } from './idb-repair';
+import { withAllocId } from './idb-alloc';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -477,18 +477,10 @@ registerBackend('IndexedDB', async (options) => {
   const storeName = (options.storeName as string) ?? 'zen-fs-config';
   const label = (options.label as string) ?? storeName;
 
-  // StoreFS aborts its index build if one directory listing is unreadable, and
-  // then allocates ids from an incomplete index (overwriting other nodes). Clear
-  // undecodable listing slots first so the index build can complete.
-  const repaired = await repairIndexedDBStore(storeName);
-  if (repaired?.repaired) {
-    console.warn(
-      `[Backend:IndexedDB] ${storeName}: reset ${repaired.repaired} corrupted directory listing(s): ` +
-        repaired.details.map((d) => `ino ${d.key}→slot ${d.data} (${d.reason})`).join(', '),
-    );
-  }
-
-  return wrapZenFSFileSystem({ backend: IndexedDB, storeName, label });
+  // 见 idb-alloc.ts：withAllocId 会在 create 里先修复解不开的目录槽（原逻辑），
+  // 再给 store 挂上官方 `allocId` 钩子，发号不再依赖内存索引 —— 从根上消除
+  // inode 撞号把目录表写成文件的问题。
+  return wrapZenFSFileSystem({ backend: withAllocId(IndexedDB), storeName, label });
 }, {
   type: 'IndexedDB',
   label: 'IndexedDB',
