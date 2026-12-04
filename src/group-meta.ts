@@ -102,8 +102,9 @@ export function isDirectoryTombstone(tombstone: TombstoneMeta): boolean {
 }
 
 /**
- * 墓碑的规范字节。字段顺序固定（`type` 只在目录墓碑上出现），保证：
- * - 旧墓碑（无 `type`）重写后字节不变，不会凭空触发一轮同步；
+ * 墓碑的规范字节。字段顺序固定（`type` 只在目录墓碑上出现，
+ * `obsolete` 只在目录墓碑且为 `true` 时出现），保证：
+ * - 旧墓碑（无 `type` / 无 `obsolete`）重写后字节不变，不会凭空触发一轮同步；
  * - 同一份墓碑在所有端写出的字节一致。
  */
 export function serializeTombstone(tombstone: TombstoneMeta): string {
@@ -114,7 +115,19 @@ export function serializeTombstone(tombstone: TombstoneMeta): string {
     confirmedBy: tombstone.confirmedBy,
   };
   if (tombstone.type) ordered.type = tombstone.type;
+  // 人工作废标记由用户手写；自动写入永远只做「保留」，不新增（见 write/save）。
+  // 只在 `true` 时写出，`false` 与缺省等价，避免多写出一个字段触发同步抖动。
+  if (isObsoleteTombstone(tombstone)) ordered.obsolete = true;
   return JSON.stringify(ordered, null, 2);
+}
+
+/**
+ * 该墓碑是否被人工作废（`obsolete: true`）。
+ *
+ * 只对目录墓碑生效：文件墓碑上的 `obsolete` 一律忽略，避免误伤单文件删除语义。
+ */
+export function isObsoleteTombstone(tombstone: TombstoneMeta): boolean {
+  return tombstone.obsolete === true && tombstone.type === 'directory';
 }
 
 /**
@@ -379,12 +392,15 @@ function normalizeTombstoneRecord(value: unknown, fallbackPath?: string): Tombst
     : [];
   const type: TombstoneType | undefined =
     record.type === 'directory' ? 'directory' : record.type === 'file' ? 'file' : undefined;
+  // 人工作废标记只认目录墓碑上的 `true`；其它任何取值（字符串、0、缺省）都当没有。
+  const obsolete = record.obsolete === true && type === 'directory';
   return {
     path,
     deletedAt: typeof record.deletedAt === 'number' ? record.deletedAt : 0,
     deletedBy: typeof record.deletedBy === 'string' ? record.deletedBy : 'unknown',
     confirmedBy,
     ...(type ? { type } : {}),
+    ...(obsolete ? { obsolete: true } : {}),
   };
 }
 
@@ -522,6 +538,9 @@ function mergeTombstone(byPath: Map<string, TombstoneMeta>, tombstone: Tombstone
   // 同一路径既有文件墓碑又有目录墓碑时，目录墓碑覆盖力更强（整棵树都删掉），
   // 保留它，避免旧的文件墓碑把语义降级成"只删这个路径"。
   if (isDirectoryTombstone(tombstone) && !isDirectoryTombstone(prev)) prev.type = 'directory';
+  // 人工作废只增不减：同路径只要有任何一份被标记 obsolete，整条就作废。
+  // （多份可能来自本地库与各副本，用户的标记不能让另一端的旧副本抵消掉。）
+  if (isObsoleteTombstone(tombstone) && prev.type === 'directory') prev.obsolete = true;
 }
 
 /**
@@ -567,7 +586,20 @@ export async function readTombstonesFromFs(
       for (const tombstone of tombstones) mergeTombstone(byPath, tombstone);
     }
   }
-  return Array.from(byPath.values());
+  // 人工作废（obsolete: true）的墓碑在这里就被丢掉，后续所有逻辑（清理、GC、
+  // 同步排除表、confirmedBy 回写）都看不到它 —— 这是"只由用户控制"的实现方式：
+  // 系统没有任何路径能读到这条记录，自然也就改不动它。
+  const active: TombstoneMeta[] = [];
+  for (const tombstone of byPath.values()) {
+    if (isObsoleteTombstone(tombstone)) {
+      log.log(
+        `[Tombstones] "${tombstone.path}" ignored — obsolete=true (marked by user)`,
+      );
+      continue;
+    }
+    active.push(tombstone);
+  }
+  return active;
 }
 
 // ---------------------------------------------------------------------------
