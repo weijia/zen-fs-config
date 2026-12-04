@@ -1172,32 +1172,46 @@ export class ConfigRepo implements IConfigRepo {
    * 判定依据是文件 mtime 晚于 `deletedAt`：写入必然刷新 mtime，因此 mtime 比删除
    * 时刻新就意味着这条墓碑已经被写操作撤销。
    */
-  private async isPathRecreatedAfterTombstone(tombstone: TombstoneMeta): Promise<boolean> {
+  private async isPathRecreatedAfterTombstone(
+    tombstone: TombstoneMeta,
+  ): Promise<boolean | undefined> {
     const surfaces: NamedTreeFS[] = [{ label: 'local-cache', fs: this.cachedFS as TreeFS }];
     for (const [id, replica] of this.replicaBackends) {
       surfaces.push({ label: id, fs: replica.instance as TreeFS });
     }
 
     const isDirTombstone = isDirectoryTombstone(tombstone);
+    // 三态：true = 确认重建（撤销墓碑）；false = 确认未重建（继续删）；
+    // undefined = 有 surface 读不到，无法判断 —— 此时**不能**当作「未重建」，
+    // 否则副本一次 429 / 网络抖动就会让刚恢复的目录被整棵删掉。
+    let unknown = false;
     for (const surface of surfaces) {
       if (isDirTombstone) {
         // 目录自身的 mtime 不可信：GiteeFS 建索引时把所有条目（含目录）的
         // mtimeMs 都写成 Date.now()，stat() 又只对普通文件回填真实 mtime。
         // 于是「删除前就存在的旧目录」在页面重挂载后会被误判成「删除后重建」，
         // 目录墓碑被提前撤销、远端残留永远删不掉。这里只看其下数据项的 mtime。
-        if (await this.dirHasEntryNewerThan(surface.fs, tombstone.path, tombstone.deletedAt)) return true;
+        const result = await this.dirHasEntryNewerThan(
+          surface.fs,
+          tombstone.path,
+          tombstone.deletedAt,
+        );
+        if (result === true) return true;
+        if (result === undefined) unknown = true;
         continue;
       }
       let mtimeMs: number;
       try {
         const inode = await surface.fs.stat(tombstone.path);
         mtimeMs = Number((inode as any)?.mtimeMs ?? 0);
-      } catch {
-        continue; // 该表面上不存在 → 不是重建
+      } catch (err) {
+        // 只有「不存在」才算这个表面没有重建证据；读失败是「不知道」。
+        if (!isNotFoundError(err)) unknown = true;
+        continue;
       }
       if (mtimeMs > tombstone.deletedAt + TOMBSTONE_RECREATE_SKEW_MS) return true;
     }
-    return false;
+    return unknown ? undefined : false;
   }
 
   /**
@@ -1212,20 +1226,24 @@ export class ConfigRepo implements IConfigRepo {
     dirPath: string,
     deletedAt: number,
     depth = 0,
-  ): Promise<boolean> {
+  ): Promise<boolean | undefined> {
     let names: string[];
     try {
       names = await fs.readdir(dirPath);
-    } catch {
-      return false; // 目录不存在 → 不是重建
+    } catch (err) {
+      // 「目录不存在」⇒ 肯定不是重建（正常删除传播走这条）。
+      // 其它错误（限流 / 网络 / 权限）⇒ 读不到，返回 undefined，调用方不得据此删除。
+      return isNotFoundError(err) ? false : undefined;
     }
+    let unknown = false;
     for (const name of names) {
       const childPath = `${dirPath}/${name}`;
       if (this.isBackendMetadataPath(childPath)) continue;
       let inode: any;
       try {
         inode = await fs.stat(childPath);
-      } catch {
+      } catch (err) {
+        if (!isNotFoundError(err)) unknown = true;
         continue;
       }
       const childIsDir =
@@ -1233,14 +1251,16 @@ export class ConfigRepo implements IConfigRepo {
           ? inode.isDirectory()
           : !!(inode && ((inode.mode ?? 0) & 0o170000) === 0o040000);
       if (childIsDir) {
-        if (depth < 4 && (await this.dirHasEntryNewerThan(fs, childPath, deletedAt, depth + 1))) {
-          return true;
+        if (depth < 4) {
+          const result = await this.dirHasEntryNewerThan(fs, childPath, deletedAt, depth + 1);
+          if (result === true) return true;
+          if (result === undefined) unknown = true;
         }
         continue;
       }
       if (Number(inode?.mtimeMs ?? 0) > deletedAt + TOMBSTONE_RECREATE_SKEW_MS) return true;
     }
-    return false;
+    return unknown ? undefined : false;
   }
 
   /** 后端内部元数据：不作为「删除后重建」的证据。 */
@@ -1293,8 +1313,21 @@ export class ConfigRepo implements IConfigRepo {
       // 用户写操作撤销了删除意图：该路径在删除之后又被写入（例如 `.sync.lock`
       // 每轮删了再建）。此时必须保留文件并让墓碑过期，否则每轮 sync 都会把它删掉。
       // `.mtime` / `.keep` 是后端内部元数据，不适用此语义，仍按删除处理。
-      if (!forceDelete && (await this.isPathRecreatedAfterTombstone(tombstone))) {
+      //
+      // 判定是三态的：`undefined` 表示有副本/本地缓存读不到（限流、网络失败、
+      // 缓存陈旧），无法确认是否被重建。这种情况本轮**不做任何删除**，墓碑原样
+      // 保留，下一轮重新判定。把「读不到」当成「没重建」会直接删掉刚恢复的目录。
+      const recreated = forceDelete ? false : await this.isPathRecreatedAfterTombstone(tombstone);
+      if (recreated === true) {
         expired.push(tombstone);
+        continue;
+      }
+      if (recreated === undefined) {
+        unresolved++;
+        log.warn(
+          `[ConfigRepo] tombstone deferred: ${tombstone.path} — re-creation state unknown ` +
+            `(a surface could not be read), skipping this round`,
+        );
         continue;
       }
 

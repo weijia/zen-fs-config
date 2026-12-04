@@ -163,6 +163,40 @@ describe('obsolete tombstones', () => {
     expect(await local.exists('/struct/a.json')).toBe(false);
   });
 
+  it('preserves unknown keys through a read-modify-write cycle', () => {
+    const raw = JSON.stringify(
+      {
+        path: '/app/data',
+        deletedAt: 123,
+        deletedBy: 'local:g',
+        confirmedBy: ['local:g'],
+        type: 'directory',
+        obsolete: true,
+        futureField: { nested: [1, 2] },
+        note: '手改',
+      },
+      null,
+      2,
+    );
+    const parsed = parseTombstoneFile(raw).tombstones[0];
+    expect(parsed.extra).toEqual({ futureField: { nested: [1, 2] }, note: '手改' });
+
+    // 改 confirmedBy 后整条写回：其它字段一个都不能少
+    parsed.confirmedBy.push('another');
+    const roundTrip = JSON.parse(serializeTombstone(parsed));
+    expect(roundTrip.obsolete).toBe(true);
+    expect(roundTrip.type).toBe('directory');
+    expect(roundTrip.futureField).toEqual({ nested: [1, 2] });
+    expect(roundTrip.note).toBe('手改');
+    expect(roundTrip.confirmedBy).toEqual(['local:g', 'another']);
+
+    // 未知键按字典序追加在末尾，字节可复现
+    const keys = Object.keys(roundTrip);
+    expect(keys.slice(0, 6)).toEqual(['path', 'deletedAt', 'deletedBy', 'confirmedBy', 'type', 'obsolete']);
+    expect(keys.slice(6)).toEqual(['futureField', 'note']);
+    expect(serializeTombstone(parsed)).toBe(serializeTombstone(parsed));
+  });
+
   it('still reports the record as a directory tombstone when parsed', () => {
     const parsed = parseTombstoneFile(serializeTombstone(obsoleteTombstone)).tombstones[0];
     expect(isDirectoryTombstone(parsed)).toBe(true);

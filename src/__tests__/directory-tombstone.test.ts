@@ -194,10 +194,45 @@ describe('directory tombstones', () => {
     expect(await local.exists(p)).toBe(true);
   });
 
-  it('TombstoneStore.process leaves a recreated directory alone (delete intent revoked)', () => {
-    // 目录在删除之后被再次写入 → mtime 更新 → 墓碑过期，不再整树删除。
-    // 这里只校验判定函数对目录墓碑的输入形态没问题（type 不参与判定）。
-    expect(isDirectoryTombstone({ ...dirTombstone, deletedAt: 1 })).toBe(true);
+  it('TombstoneStore.process leaves a recreated directory alone (delete intent revoked)', async () => {
+    // 用户在删除之后又把目录写回来：子文件 mtime = now，晚于 deletedAt。
+    // 期望：文件保留、墓碑被撤销（而不是继续按树清理）。
+    const local = await createBackend({ type: 'InMemory', options: { label: 'revoked-local' } });
+    const target = await createBackend({ type: 'InMemory', options: { label: 'revoked-target' } });
+    for (const fs of [local, target]) {
+      await fs.mkdir('/data/reborn', { recursive: true } as any).catch(() => undefined);
+      await fs.writeFile('/data/reborn/a.txt', 'a');
+    }
+
+    const store = new TombstoneStore(local, 'local:g');
+    await store.write({ ...dirTombstone, path: '/data/reborn', deletedAt: Date.now() - 60_000 });
+
+    await store.process([{ id: 'target', fs: target }]);
+
+    expect(await local.exists('/data/reborn/a.txt')).toBe(true);
+    expect(await target.exists('/data/reborn/a.txt')).toBe(true);
+    expect(await store.list()).toHaveLength(0);
+  });
+
+  it('keeps deleting when the directory only holds fresh backend placeholders', async () => {
+    // `.keep` / `.keep.mtime` 的 mtime 每轮同步都会刷新，不能当作重建证据。
+    const local = await createBackend({ type: 'InMemory', options: { label: 'placeholder-local' } });
+    const target = await createBackend({ type: 'InMemory', options: { label: 'placeholder-target' } });
+    for (const fs of [local, target]) {
+      await fs.mkdir('/data/empty', { recursive: true } as any).catch(() => undefined);
+      await fs.writeFile('/data/empty/.keep', '\n');
+      await fs.writeFile('/data/empty/.keep.mtime', '{"mtime":1}');
+    }
+
+    const store = new TombstoneStore(local, 'local:g');
+    await store.write({ ...dirTombstone, path: '/data/empty', deletedAt: Date.now() - 60_000 });
+
+    await store.process([{ id: 'target', fs: target }]);
+
+    expect(await local.exists('/data/empty')).toBe(false);
+    expect(await target.exists('/data/empty')).toBe(false);
+    // 墓碑仍然有效，等保留期结束再 GC。
+    expect(await store.list()).toHaveLength(1);
   });
 
   it('ignores synthetic directory mtime — only child mtimes prove a re-creation', async () => {

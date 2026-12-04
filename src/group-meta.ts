@@ -106,6 +106,10 @@ export function isDirectoryTombstone(tombstone: TombstoneMeta): boolean {
  * `obsolete` 只在目录墓碑且为 `true` 时出现），保证：
  * - 旧墓碑（无 `type` / 无 `obsolete`）重写后字节不变，不会凭空触发一轮同步；
  * - 同一份墓碑在所有端写出的字节一致。
+ *
+ * 解析时未能识别的键放在 `extra` 里**原样写回**（按字典序追加在末尾）。这样
+ * 「读 → 改 confirmedBy → 写」这一圈不会把别的版本新增的字段静默丢掉 ——
+ * 字段级保留靠的是一次读取，而不是写之前再读一遍原文。
  */
 export function serializeTombstone(tombstone: TombstoneMeta): string {
   const ordered: Record<string, unknown> = {
@@ -118,6 +122,11 @@ export function serializeTombstone(tombstone: TombstoneMeta): string {
   // 人工作废标记由用户手写；自动写入永远只做「保留」，不新增（见 write/save）。
   // 只在 `true` 时写出，`false` 与缺省等价，避免多写出一个字段触发同步抖动。
   if (isObsoleteTombstone(tombstone)) ordered.obsolete = true;
+  // 未知键按字典序追加：顺序确定，同一份墓碑在任何端写出的字节都一致。
+  for (const key of Object.keys(tombstone.extra ?? {}).sort()) {
+    if (key in ordered) continue;
+    ordered[key] = tombstone.extra![key];
+  }
   return JSON.stringify(ordered, null, 2);
 }
 
@@ -394,6 +403,12 @@ function normalizeTombstoneRecord(value: unknown, fallbackPath?: string): Tombst
     record.type === 'directory' ? 'directory' : record.type === 'file' ? 'file' : undefined;
   // 人工作废标记只认目录墓碑上的 `true`；其它任何取值（字符串、0、缺省）都当没有。
   const obsolete = record.obsolete === true && type === 'directory';
+  // 未知键原样留存：写回时按字典序追加，避免「读-改-写」把新版本加的字段洗掉。
+  const extra: Record<string, unknown> = {};
+  for (const [key, raw] of Object.entries(record)) {
+    if (TombstoneMetaKnownKeys.has(key)) continue;
+    extra[key] = raw;
+  }
   return {
     path,
     deletedAt: typeof record.deletedAt === 'number' ? record.deletedAt : 0,
@@ -401,8 +416,12 @@ function normalizeTombstoneRecord(value: unknown, fallbackPath?: string): Tombst
     confirmedBy,
     ...(type ? { type } : {}),
     ...(obsolete ? { obsolete: true } : {}),
+    ...(Object.keys(extra).length > 0 ? { extra } : {}),
   };
 }
+
+/** 已识别的墓碑字段；其余键进 `extra` 原样保留。 */
+const TombstoneMetaKnownKeys = new Set(['path', 'deletedAt', 'deletedBy', 'confirmedBy', 'type', 'obsolete']);
 
 /**
  * 规范化墓碑路径：补上前导 `/`，去掉结尾 `/`。
@@ -541,6 +560,14 @@ function mergeTombstone(byPath: Map<string, TombstoneMeta>, tombstone: Tombstone
   // 人工作废只增不减：同路径只要有任何一份被标记 obsolete，整条就作废。
   // （多份可能来自本地库与各副本，用户的标记不能让另一端的旧副本抵消掉。）
   if (isObsoleteTombstone(tombstone) && prev.type === 'directory') prev.obsolete = true;
+  // 未识别键取并集：两份墓碑各带一半时，写回的是完整的那份。
+  if (tombstone.extra) {
+    const merged = { ...(prev.extra ?? {}) };
+    for (const [key, value] of Object.entries(tombstone.extra)) {
+      if (!(key in merged)) merged[key] = value;
+    }
+    prev.extra = merged;
+  }
 }
 
 /**
@@ -935,8 +962,17 @@ export class TombstoneStore {
     // 每轮重新核对：上一轮确认过的副本可能又被同步写回来了。
     this.verifiedAbsent.clear();
     for (const tombstone of tombstones) {
-      if (await this.wasRecreatedAfterDeletion(tombstone)) {
+      // 三态：`undefined` = 存储读不到，无法判断是否被重建。本轮不做任何删除，
+      // 墓碑原样保留，下一轮再判。把「读不到」当成「没重建」会误删刚写回的数据。
+      const recreated = await this.wasRecreatedAfterDeletion(tombstone);
+      if (recreated === true) {
         expired.push(tombstone);
+        continue;
+      }
+      if (recreated === undefined) {
+        log.warn(
+          `[TombstoneStore] deferred tombstone for ${tombstone.path} — re-creation state unknown`,
+        );
         continue;
       }
       await this.deleteEverywhere(this.fs, tombstone);
@@ -998,7 +1034,9 @@ export class TombstoneStore {
    * 只看本地主存储：副本上的同路径文件可能只是「删除之前的旧副本」，它的 mtime
    * 本来就旧，用副本判定既不可靠又会掩盖真正的删除传播。
    */
-  private async wasRecreatedAfterDeletion(tombstone: TombstoneMeta): Promise<boolean> {
+  private async wasRecreatedAfterDeletion(
+    tombstone: TombstoneMeta,
+  ): Promise<boolean | undefined> {
     // 目录自身的 mtime 不可信：从远端拉回来的目录，其 mtime 可能来自后端合成的
     // 「建索引时刻」（GiteeFS 就是这样），而不是真实写入时间。目录墓碑一律看
     // 其下数据项的 mtime，只剩 `.keep` / `.mtime` / `.version` 占位时视为残留，
@@ -1007,29 +1045,37 @@ export class TombstoneStore {
       return this.dirHasEntryNewerThan(this.fs, tombstone.path, tombstone.deletedAt);
     }
     const mtimeMs = await this.mtimeOf(this.fs, tombstone.path);
-    if (mtimeMs === null) return false;
+    if (mtimeMs === undefined) return undefined; // 读不到 → 不判断
+    if (mtimeMs === null) return false; // 不存在 → 不是重建
     return mtimeMs > tombstone.deletedAt + RECREATE_AFTER_DELETE_SKEW_MS;
   }
 
+  /**
+   * @returns `true` 有删除后写入的数据项；`false` 确认没有；`undefined` 读不到
+   * （存储错误），调用方不得据此删除。
+   */
   private async dirHasEntryNewerThan(
     fs: any,
     dirPath: string,
     deletedAt: number,
     depth = 0,
-  ): Promise<boolean> {
+  ): Promise<boolean | undefined> {
     let names: string[];
     try {
       names = await fs.readdir(dirPath);
-    } catch {
-      return false; // 目录不存在 → 不是重建
+    } catch (err) {
+      // 目录不存在 ⇒ 不是重建；其余错误 ⇒ 读不到，不能当作「没重建」。
+      return isNotFoundError(err) ? false : undefined;
     }
+    let unknown = false;
     for (const name of names) {
       const childPath = `${dirPath}/${name}`;
       if (isHiddenPlaceholderPath(childPath) || childPath.endsWith('.version')) continue;
       let inode: any;
       try {
         inode = await fs.stat(childPath);
-      } catch {
+      } catch (err) {
+        if (!isNotFoundError(err)) unknown = true;
         continue;
       }
       const isChildDir =
@@ -1037,23 +1083,26 @@ export class TombstoneStore {
           ? inode.isDirectory()
           : !!(inode && ((inode.mode ?? 0) & 0o170000) === 0o040000);
       if (isChildDir) {
-        if (depth < 4 && (await this.dirHasEntryNewerThan(fs, childPath, deletedAt, depth + 1))) {
-          return true;
+        if (depth < 4) {
+          const result = await this.dirHasEntryNewerThan(fs, childPath, deletedAt, depth + 1);
+          if (result === true) return true;
+          if (result === undefined) unknown = true;
         }
         continue;
       }
       if (Number(inode?.mtimeMs ?? 0) > deletedAt + RECREATE_AFTER_DELETE_SKEW_MS) return true;
     }
-    return false;
+    return unknown ? undefined : false;
   }
 
-  private async mtimeOf(fs: any, filePath: string): Promise<number | null> {
+  /** `undefined` = 读取失败（区别于 `null` = 文件不存在）。 */
+  private async mtimeOf(fs: any, filePath: string): Promise<number | null | undefined> {
     try {
       const stat = await fs.stat?.(filePath);
       const mtimeMs = Number(stat?.mtimeMs);
-      return Number.isFinite(mtimeMs) ? mtimeMs : null;
-    } catch {
-      return null; // 不存在（或后端不支持 stat）→ 不判定为重建
+      return Number.isFinite(mtimeMs) ? mtimeMs : 0;
+    } catch (err) {
+      return isNotFoundError(err) ? null : undefined;
     }
   }
 
