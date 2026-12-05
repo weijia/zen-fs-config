@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zen-fs-config · 类图</title>
+<style>
+  :root{
+    --ink:#1f2937; --muted:#64748b; --line:#e2e8f0; --bg:#f7f8fa;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}
+  header{padding:20px 28px 10px}
+  h1{margin:0;font-size:19px;font-weight:650;letter-spacing:.2px}
+  .sub{margin-top:4px;color:var(--muted);font-size:12.5px}
+  .bar{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;
+    padding:5px 11px;font-size:12.5px;cursor:pointer}
+  button:hover{border-color:#cbd5e1;background:#fbfdff}
+  .hint{color:var(--muted);font-size:12px}
+  .viewport{overflow:auto;padding:6px 24px 20px}
+  .canvas{position:relative;width:1690px;height:900px;transform-origin:top left}
+  svg.lines{position:absolute;inset:0;width:1690px;height:900px;z-index:0;pointer-events:none}
+  .node{position:absolute;z-index:1;background:#fff;border:1px solid var(--line);
+    border-radius:10px;box-shadow:0 1px 2px rgba(15,23,42,.04);padding:9px 11px 10px;
+    transition:box-shadow .15s,border-color .15s,opacity .15s}
+  .node .ttl{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+  .node .name{font-weight:650;font-size:13.5px;letter-spacing:.1px}
+  .node .badge{font-size:10.5px;padding:1px 6px;border-radius:999px;color:#fff;font-weight:600}
+  .node .path{font-size:10.5px;color:var(--muted);margin-top:1px}
+  .node ul{margin:6px 0 0;padding:0;list-style:none;border-top:1px dashed #eef2f7;padding-top:6px}
+  .node li{font-size:11.5px;color:#334155;margin:1.5px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .node li b{font-weight:600;color:#0f172a}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;color:var(--muted);font-size:11.5px;margin-top:6px}
+  .legend i{display:inline-block;width:26px;height:0;border-top:2px solid #64748b;vertical-align:middle;margin-right:6px}
+  .legend i.d{border-top-style:dashed;border-top-color:#94a3b8}
+  .legend i.x{border-top:2px dotted #94a3b8}
+  footer{padding:3px 28px 26px;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>zen-fs-config · 类图</h1>
+  <div class="sub">仅覆盖本包 <code>src/</code>；zen-fs-sync / zen-fs-cache / 各后端折叠在右侧一列，用来说明依赖边界。</div>
+  <div class="bar">
+    <button data-zoom="0.6">60%</button>
+    <button data-zoom="0.8">80%</button>
+    <button data-zoom="1">100%</button>
+    <button data-fit>适应宽度</button>
+    <span class="hint">悬停任意类，只看与它相关的连线</span>
+  </div>
+</header>
+
+<div class="viewport" id="viewport">
+  <div class="canvas" id="canvas">
+    <svg class="lines" id="lines" viewBox="0 0 1690 900" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#64748b"></path>
+        </marker>
+        <marker id="arrowD" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"></path>
+        </marker>
+      </defs>
+    </svg>
+  </div>
+</div>
+
+<div class="viewport" style="padding-top:0">
+  <div class="legend">
+    <span><i></i>组合 / 强依赖</span>
+    <span><i class="d"></i>工厂产出 / 可选装配</span>
+    <span><i class="x"></i>已弃用实现</span>
+  </div>
+  <footer>
+    竖排三列自上而下分别是：对外 API、仓库核心、元数据组件；右侧两列是装配函数与外部依赖。紫色=API，蓝色=核心，橙色=元数据，
+    青色=装配，灰色=外部依赖。
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var COLORS = { api: "#7c3aed", core: "#2563eb", meta: "#d97706", asm: "#0d9488", ext: "#64748b" };
+
+  var nodes = [
+    // ---- 对外 API ----
+    { id: "a1", x: 32, y: 60, w: 250, c: "api",
+      name: "AppRepoImpl / DataGroupImpl", path: "api-v2.ts:275 / 478", badge: "implements AppRepo / DataGroup",
+      lines: ["Connect V2 门面：fs / addBackend", "dataGroups / createDataGroup", "onSyncEvent 订阅同步进度"] },
+    { id: "a2", x: 32, y: 260, w: 250, c: "api",
+      name: "错误类型", path: "api-v2.ts:169-230 · connect.ts:161/173",
+      lines: ["ConnectV2Error → 10 个语义子类", "RemoteUnreachableError / NeedsInitError", "由 connect 包装后统一抛出"] },
+
+    // ---- 仓库核心 ----
+    { id: "b1", x: 310, y: 60, w: 330, c: "core",
+      name: "ConfigRepo", path: "config-repo.ts:471", badge: "implements IConfigRepo",
+      lines: ["cachedFS / fullFS / fs / rootFS", "syncEngine：ZenFSSync", "replicaBackends / appDataGroups", "setupSync() / setupReplica()", "processTombstones() 系列", "cacheOptions?: CacheOptions"] },
+    { id: "b2", x: 310, y: 380, w: 330, c: "core",
+      name: "AppDataGroupImpl", path: "config-repo.ts:4498", badge: "implements AppDataGroup",
+      lines: ["localFS：IDB（data 域）", "fs = createChrootFS(localFS, '/')", "syncEngine：独立一个", "tombstones / versions / conflicts", "addBackend() / runRemoteSetup()", "<b>副本未接 wrapWithCache</b>"] },
+    { id: "b3", x: 310, y: 700, w: 330, c: "core",
+      name: "DataSyncGroup", path: "data-sync-group.ts:72", badge: "deprecated", badgeGrey: true,
+      lines: ["独立 createDataSyncGroup（已弃用）", "_registerBackend() 裸实例建对", "与 AppDataGroupImpl 重复实现"] },
+
+    // ---- 元数据组件 ----
+    { id: "c1", x: 680, y: 60, w: 310, c: "meta",
+      name: "TombstoneStore", path: "group-meta.ts:836",
+      lines: ["list() / write() / save() / remove()", "process()：删本地 + 每个副本", "confirm()：只记真正核对的路径", "pathFor() → .meta/tombstones/*.json"] },
+    { id: "c2", x: 680, y: 260, w: 310, c: "meta",
+      name: "VersionStore", path: "group-meta.ts:1129",
+      lines: ["read() / record() / remove()", "sha256 内容哈希 + 递增版本号", "pathFor() → .meta/versions/*.json"] },
+    { id: "c3", x: 680, y: 410, w: 310, c: "meta",
+      name: "ConflictStore", path: "group-meta.ts:1191",
+      lines: ["archive()：存 source / target 备份", "list() / read()：回看历史冲突", "依赖 VersionStore 的版本号"] },
+    { id: "c4", x: 680, y: 560, w: 310, c: "meta",
+      name: "FolderStore", path: "folder-backend.ts:36", badge: "implements SyncMapStore",
+      lines: ["zenfs StoreFS 的同步键值存储", "keys() / get() / set() / delete()", "一个 inode 一个文件"] },
+    { id: "c5", x: 680, y: 700, w: 310, c: "meta",
+      name: "元数据函数群", path: "group-meta.ts · canonical-json.ts · serializer.ts",
+      lines: ["readGroupDescriptor / writeGroupDescriptor", "readTombstonesFromFs / writeBackendMetaDescriptor", "encodeMetaPath / decodeMetaPath", "serializeGroupDescriptor（规范化 JSON）"] },
+
+    // ---- 装配函数 ----
+    { id: "d1", x: 1030, y: 60, w: 280, c: "asm",
+      name: "wrapWithCache()", path: "cache-wrapper.ts:27", badge: "仅启动装配",
+      lines: ["CachedFileSystem + IdbCacheStore", "prefix：zen-fs-config:<backendId>:", "ttlMs 默认 0", "只转发 shouldSync / writeFileWithMtime"] },
+    { id: "d2", x: 1030, y: 230, w: 280, c: "asm",
+      name: "适配函数", path: "adapters.ts:48 / 211 / 145",
+      lines: ["backendToSyncableFS()", "cachedFSToSyncableFS()", "zenfsPromisesToSyncableFS()", "SyncableFS 能力的唯一出口"] },
+    { id: "d3", x: 1030, y: 400, w: 280, c: "asm",
+      name: "createChrootFS() / createFullFS()", path: "context-fs.ts:119 / 315",
+      lines: ["路径隔离 + onUnlink/onRmdir 钩子", "fs = /appId 视图，rootFS = '/' 视图"] },
+    { id: "d4", x: 1030, y: 540, w: 280, c: "asm",
+      name: "createBackend() + 注册表", path: "backend-registry.ts:133 / 113",
+      lines: ["registerBackend(type, factory)", "按 type 实例化 BackendInstance", "remotestorage / webdav / gitee / github / folder"] },
+
+    // ---- 外部依赖 ----
+    { id: "e1", x: 1350, y: 60, w: 300, c: "ext",
+      name: "ZenFSSync / SyncPair", path: "zen-fs-sync",
+      lines: ["addPair() / sync() / watch()", "每个仓库各持有一个 ZenFSSync", "SyncPair：两端快照 diff"] },
+    { id: "e2", x: 1350, y: 240, w: 300, c: "ext",
+      name: "SyncableFS", path: "zen-fs-sync/src/types.ts:40", badge: "interface",
+      lines: ["readdir / stat / readFile / writeFile", "getRevision / shouldSync? / createSnapshot?"] },
+    { id: "e3", x: 1350, y: 370, w: 300, c: "ext",
+      name: "CachedFileSystem / CacheStore", path: "zen-fs-cache",
+      lines: ["路径级内容缓存（IndexedDB）", "ttlMs=0 → 每次读先 getRevision", "exists() 绕过自身 store"] },
+    { id: "e4", x: 1350, y: 530, w: 300, c: "ext",
+      name: "后端实现", path: "zen-fs-remotestoragejs / webdav / gitee / github",
+      lines: ["RemoteStorageFileSystem", "SyncableWebDAVFS / WebDAVFS", "GiteeFS / GithubFS"] }
+  ];
+
+  var edges = [
+    { f: "a1", t: "b1", r: "gx", gx: 298, label: "使用", kind: "solid" },
+    { f: "a1", t: "b2", r: "gx", gx: 298, label: "委托", kind: "solid" },
+    { f: "b1", t: "b2", r: "v",  label: "0..*", kind: "solid" },
+    { f: "b3", t: "b2", r: "v",  label: "同一接口的旧实现", kind: "dot" },
+    { f: "b2", t: "c1", r: "gx", gx: 662, label: "owns", kind: "solid" },
+    { f: "b2", t: "c2", r: "gx", gx: 662, label: "", kind: "solid" },
+    { f: "b2", t: "c3", r: "gx", gx: 662, label: "", kind: "solid" },
+    { f: "b1", t: "c5", r: "gx", gx: 662, label: "读写 .meta", kind: "dashed" },
+    { f: "b1", t: "d1", r: "vy", y: 42, ox: 0.35, label: "启动装配", kind: "dashed" },
+    { f: "b1", t: "e1", r: "vy", y: 22, ox: 0.75, label: "syncEngine", kind: "solid" },
+    { f: "d1", t: "e3", r: "gx", gx: 1330, label: "", kind: "dashed" },
+    { f: "d2", t: "e2", r: "gx", gx: 1330, label: "", kind: "dashed" },
+    { f: "d4", t: "e4", r: "gx", gx: 1332, label: "", kind: "dashed" },
+    { f: "d4", t: "c4", r: "gx", gx: 1016, label: "", kind: "dashed" },
+    { f: "b1", t: "d3", r: "gx", gx: 1016, label: "", kind: "dashed" }
+  ];
+
+  var canvas = document.getElementById("canvas");
+  var svg = document.getElementById("lines");
+  var NS = "http://www.w3.org/2000/svg";
+  var boxes = {};
+
+  nodes.forEach(function (n) {
+    var el = document.createElement("div");
+    el.className = "node";
+    el.style.left = n.x + "px";
+    el.style.top = n.y + "px";
+    el.style.width = n.w + "px";
+    el.style.borderTop = "3px solid " + COLORS[n.c];
+
+    var head = '<div class="ttl"><span class="name">' + n.name + "</span>";
+    if (n.badge) head += '<span class="badge" style="background:' + (n.badgeGrey ? "#94a3b8" : COLORS[n.c]) + '">' + n.badge + "</span>";
+    head += "</div>";
+    var path = '<div class="path">' + n.path + "</div>";
+    var list = "<ul>" + n.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>";
+    el.innerHTML = head + path + list;
+    canvas.appendChild(el);
+    boxes[n.id] = { x: n.x, y: n.y, w: n.w, h: el.offsetHeight, el: el };
+  });
+
+  function anchor(rect, side) {
+    if (side === "r") return { x: rect.x + rect.w, y: rect.y + rect.h / 2 };
+    if (side === "l") return { x: rect.x, y: rect.y + rect.h / 2 };
+    if (side === "t") return { x: rect.x + rect.w / 2, y: rect.y };
+    return { x: rect.x + rect.w / 2, y: rect.y + rect.h };
+  }
+
+  function buildPath(e) {
+    var s = boxes[e.f], t = boxes[e.t], p = [], labelPos;
+    if (e.r === "h") {
+      var toRight = (t.x + t.w / 2) > (s.x + s.w / 2);
+      var a = anchor(s, toRight ? "r" : "l");
+      var b = anchor(t, toRight ? "l" : "r");
+      p = [a, b];
+      labelPos = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 - 8 };
+    } else if (e.r === "v") {
+      var down = (t.y + t.h / 2) > (s.y + s.h / 2);
+      var a1 = anchor(s, down ? "b" : "t");
+      var b1 = anchor(t, down ? "t" : "b");
+      p = [a1, b1];
+      labelPos = { x: (a1.x + b1.x) / 2 + 10, y: (a1.y + b1.y) / 2 };
+    } else if (e.r === "gx") {
+      var sRight = e.gx > (s.x + s.w / 2);
+      var tRight = e.gx > (t.x + t.w / 2);
+      var a2 = anchor(s, sRight ? "r" : "l");
+      var b2 = anchor(t, tRight ? "r" : "l");
+      p = [a2, { x: e.gx, y: a2.y }, { x: e.gx, y: b2.y }, b2];
+      labelPos = { x: a2.x + (sRight ? 10 : -10), y: a2.y - 7, anchor: sRight ? "start" : "end" };
+    } else { // vy：先上/下到走廊，再横穿，再落到目标顶/底
+      var a3 = { x: s.x + s.w * (e.ox || 0.5), y: s.y };
+      var b3 = { x: t.x + t.w * 0.5, y: t.y };
+      p = [a3, { x: a3.x, y: e.y }, { x: b3.x, y: e.y }, b3];
+      labelPos = { x: a3.x + 8, y: e.y + 12, anchor: "start" };
+    }
+    return { points: p, labelPos: labelPos };
+  }
+
+  edges.forEach(function (e) {
+    var built = buildPath(e);
+    var d = built.points.map(function (pt, i) {
+      return (i ? "L" : "M") + pt.x.toFixed(1) + "," + pt.y.toFixed(1);
+    }).join(" ");
+
+    var path = document.createElementNS(NS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", e.kind === "solid" ? "#64748b" : "#94a3b8");
+    path.setAttribute("stroke-width", e.kind === "solid" ? "1.6" : "1.3");
+    if (e.kind === "dashed") path.setAttribute("stroke-dasharray", "5 4");
+    if (e.kind === "dot") path.setAttribute("stroke-dasharray", "2 4");
+    path.setAttribute("marker-end", e.kind === "solid" ? "url(#arrow)" : "url(#arrowD)");
+    path.setAttribute("data-f", e.f);
+    path.setAttribute("data-t", e.t);
+    svg.appendChild(path);
+
+    if (e.label) {
+      var txt = document.createElementNS(NS, "text");
+      txt.setAttribute("x", built.labelPos.x);
+      txt.setAttribute("y", built.labelPos.y);
+      txt.setAttribute("fill", "#64748b");
+      txt.setAttribute("font-size", "10.5");
+      txt.setAttribute("font-family", "inherit");
+      txt.setAttribute("text-anchor", built.labelPos.anchor || "middle");
+      txt.setAttribute("paint-order", "stroke");
+      txt.setAttribute("stroke", "#f7f8fa");
+      txt.setAttribute("stroke-width", "3");
+      txt.setAttribute("data-f", e.f);
+      txt.setAttribute("data-t", e.t);
+      txt.textContent = e.label;
+      svg.appendChild(txt);
+    }
+  });
+
+  Object.keys(boxes).forEach(function (id) {
+    var el = boxes[id].el;
+    el.addEventListener("mouseenter", function () {
+      var lines = svg.querySelectorAll("path, text");
+      for (var i = 0; i < lines.length; i++) {
+        var f = lines[i].getAttribute("data-f"), t = lines[i].getAttribute("data-t");
+        lines[i].style.opacity = (f === id || t === id) ? "1" : "0.08";
+      }
+      Object.keys(boxes).forEach(function (other) {
+        boxes[other].el.style.opacity = other === id ? "1" : "0.55";
+        boxes[other].el.style.boxShadow = other === id ? "0 0 0 2px rgba(37,99,235,.16),0 2px 6px rgba(15,23,42,.06)" : "";
+      });
+    });
+    el.addEventListener("mouseleave", function () {
+      var lines = svg.querySelectorAll("path, text");
+      for (var i = 0; i < lines.length; i++) lines[i].style.opacity = "1";
+      Object.keys(boxes).forEach(function (other) {
+        boxes[other].el.style.opacity = "1";
+        boxes[other].el.style.boxShadow = "";
+      });
+    });
+  });
+
+  var scale = 1;
+  function applyScale() { canvas.style.transform = "scale(" + scale + ")"; }
+  document.querySelectorAll("[data-zoom]").forEach(function (b) {
+    b.addEventListener("click", function () { scale = parseFloat(b.getAttribute("data-zoom")); applyScale(); });
+  });
+  var fit = document.querySelector("[data-fit]");
+  if (fit) fit.addEventListener("click", function () {
+    var vp = document.getElementById("viewport");
+    scale = Math.max(0.35, Math.min(1, (vp.clientWidth - 56) / 1690));
+    applyScale();
+  });
+})();
+</script>
+</body>
+</html>

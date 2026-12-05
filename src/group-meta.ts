@@ -322,10 +322,28 @@ async function readJson<T>(fs: MetaFS, path: string): Promise<T | null> {
 /** Read a text file, returning `null` when it does not exist / cannot be read. */
 async function readText(fs: MetaFS, path: string): Promise<string | null> {
   try {
-    return new TextDecoder().decode(toBytes(await fs.readFile(path)));
+    return new TextDecoder().decode(toBytes(await readFileBytes(fs, path)));
   } catch {
     return null;
   }
+}
+
+/**
+ * 读整个文件的字节。
+ *
+ * `readFile` / `open` 都不是 `@zenfs/core` 的**后端实例**契约：它们只存在于 VFS
+ * 视图层（`fs.promises` 那套是 `open()` + `read()` 拼出来的），后端实例本身只
+ * 提供 `stat` / `read(path, buffer, start, end)` 这些原语。所以对「任意后端实例」
+ * 读文件不能假设 `readFile` 存在，按契约退化成 `stat` 取长度 + 一次 `read`。
+ */
+async function readFileBytes(fs: any, path: string): Promise<Uint8Array> {
+  if (typeof fs?.readFile === 'function') return toBytes(await fs.readFile(path));
+  const stat: any = await fs.stat(path);
+  const size = Number(stat?.size ?? 0);
+  if (!(size > 0)) return new Uint8Array(0);
+  const buffer = new Uint8Array(size);
+  await fs.read(path, buffer, 0, size);
+  return buffer;
 }
 
 async function writeJson(fs: MetaFS, path: string, value: unknown): Promise<void> {
@@ -336,7 +354,7 @@ async function writeJson(fs: MetaFS, path: string, value: unknown): Promise<void
 async function existsSafe(fs: MetaFS, path: string): Promise<boolean> {
   try {
     if (typeof fs.exists === 'function') return await fs.exists(path);
-    await fs.readFile(path);
+    await readFileBytes(fs, path);
     return true;
   } catch {
     return false;
@@ -595,7 +613,7 @@ export async function readTombstonesFromFs(
       const filePath = `${dir}/${entry}`;
       let raw: string;
       try {
-        raw = new TextDecoder().decode(toBytes(await fs.readFile(filePath)));
+        raw = new TextDecoder().decode(toBytes(await readFileBytes(fs, filePath)));
       } catch (err) {
         warn(
           `[Tombstones] unreadable tombstone ${filePath}: ` +
@@ -964,7 +982,7 @@ export class TombstoneStore {
     for (const tombstone of tombstones) {
       // 三态：`undefined` = 存储读不到，无法判断是否被重建。本轮不做任何删除，
       // 墓碑原样保留，下一轮再判。把「读不到」当成「没重建」会误删刚写回的数据。
-      const recreated = await this.wasRecreatedAfterDeletion(tombstone);
+      const recreated = await this.wasRecreatedAfterDeletion(tombstone, targets);
       if (recreated === true) {
         expired.push(tombstone);
         continue;
@@ -1029,12 +1047,32 @@ export class TombstoneStore {
   }
 
   /**
-   * 本地存储上该路径的 mtime 是否晚于墓碑的删除时刻。
+   * 目标路径是否在墓碑删除之后被重新写入。
    *
-   * 只看本地主存储：副本上的同路径文件可能只是「删除之前的旧副本」，它的 mtime
-   * 本来就旧，用副本判定既不可靠又会掩盖真正的删除传播。
+   * 判定要看**全部可见面**：本地主存储 + 每个同步目标。只看本地会漏掉一种真实
+   * 情况——删除传播还没把路径撤到目标上，用户已经在目标端（真远端）重建了目录，
+   * 此时本地仍不存在，只看本地就会判成「没重建」并把重建出来的数据删掉。
+   *
+   * 聚合规则：任一面给出 `true` ⇒ 重建（证据只需要一处）；都没有证据但有一处
+   * 读不到 ⇒ `undefined`（本轮不动）；全部面都确认没有 ⇒ `false`。
    */
   private async wasRecreatedAfterDeletion(
+    tombstone: TombstoneMeta,
+    targets: TombstoneTarget[] = [],
+  ): Promise<boolean | undefined> {
+    const surfaces = [this.fs, ...targets.map((target) => target.fs)];
+    let unknown = false;
+    for (const fs of surfaces) {
+      const verdict = await this.recreatedOnSurface(fs, tombstone);
+      if (verdict === true) return true;
+      if (verdict === undefined) unknown = true;
+    }
+    return unknown ? undefined : false;
+  }
+
+  /** 单个存储面上的重建判定（三态，语义同 {@link wasRecreatedAfterDeletion}）。 */
+  private async recreatedOnSurface(
+    fs: any,
     tombstone: TombstoneMeta,
   ): Promise<boolean | undefined> {
     // 目录自身的 mtime 不可信：从远端拉回来的目录，其 mtime 可能来自后端合成的
@@ -1042,9 +1080,9 @@ export class TombstoneStore {
     // 其下数据项的 mtime，只剩 `.keep` / `.mtime` / `.version` 占位时视为残留，
     // 不算重建。
     if (isDirectoryTombstone(tombstone)) {
-      return this.dirHasEntryNewerThan(this.fs, tombstone.path, tombstone.deletedAt);
+      return this.dirHasEntryNewerThan(fs, tombstone.path, tombstone.deletedAt);
     }
-    const mtimeMs = await this.mtimeOf(this.fs, tombstone.path);
+    const mtimeMs = await this.mtimeOf(fs, tombstone.path);
     if (mtimeMs === undefined) return undefined; // 读不到 → 不判断
     if (mtimeMs === null) return false; // 不存在 → 不是重建
     return mtimeMs > tombstone.deletedAt + RECREATE_AFTER_DELETE_SKEW_MS;

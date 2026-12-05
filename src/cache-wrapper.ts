@@ -78,5 +78,18 @@ export function wrapWithCache(
     ) => backend.writeFileWithMtime(path, data, mtimeMs);
   }
 
+  // Pass through createSnapshot from the underlying backend.
+  //
+  // 墓碑判定前的「把副本视图对齐到当前远端」走的正是这个方法
+  // （config-repo.refreshReplicaSurfaces）：它无条件拉一次整棵树，不受读路径上
+  // 新鲜度 TTL 的限制。包装层若吞掉它，那一步会被
+  // `typeof instance.createSnapshot !== 'function'` 静默跳过 —— 索引陈旧时，
+  // 目录墓碑会把「远端已经重建的目录」判成没重建，然后按陈旧视图清理并
+  // 报「已清干净」，远端残留再也没人管。
+  if (typeof backend.createSnapshot === 'function') {
+    (wrapped as any).createSnapshot = (root: string, filter?: any) =>
+      backend.createSnapshot(root, filter);
+  }
+
   return wrapped;
 }

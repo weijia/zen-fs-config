@@ -615,6 +615,32 @@ export class ConfigRepo implements IConfigRepo {
    */
   private initialSyncPromise: Promise<void> | null = null;
 
+  /**
+   * 在途的冲突归档。冲突是同步过程中通过事件抛出来的，归档本身是异步副作用；
+   * 不登记的话 `flush()` 返回时归档可能还没落盘（`listConflicts()` 直接读不到）。
+   */
+  private pendingConflictArchives = new Set<Promise<void>>();
+
+  /** 登记一次冲突归档，并把「等它完成」纳入 flush / listConflicts 的语义。 */
+  private trackConflictArchive(event: SyncEvent): void {
+    let p: Promise<void>;
+    p = this.handleConflict(event)
+      .catch((err) => {
+        log.warn('[ConfigRepo] conflict archive failed:', err);
+      })
+      .finally(() => {
+        this.pendingConflictArchives.delete(p);
+      });
+    this.pendingConflictArchives.add(p);
+  }
+
+  private async drainConflictArchives(): Promise<void> {
+    // 归档过程本身可能再触发同步事件，用循环等到集合真的空掉。
+    while (this.pendingConflictArchives.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingConflictArchives));
+    }
+  }
+
   constructor(
     appId: string,
     nodeId: string,
@@ -855,6 +881,9 @@ export class ConfigRepo implements IConfigRepo {
     // 4. Update tombstone confirmations + GC
     await this.updateTombstoneConfirmations();
     await this.gcTombstones();
+    // 5. 等挂起的冲突归档落盘：冲突事件是同步过程中抛出的，归档是异步副作用，
+    //    不 await 的话 `flush()` 返回时 `listConflicts()` 还看不到刚发生的冲突。
+    await this.drainConflictArchives();
     // Clear cache — flush is complete, next read should fetch fresh data
     this.invalidateTombstoneCache();
     return Array.from(resultsMap.values());
@@ -1039,6 +1068,32 @@ export class ConfigRepo implements IConfigRepo {
    *
    * @param minIntervalMs 节流间隔（0 = 立即执行）。preSyncHook 传 60s。
    */
+  /**
+   * 把每个副本实例（L3）的视图对齐到当前远端。
+   *
+   * 走的是后端已有的 `createSnapshot()`（`SyncableFS` 契约方法，同步引擎每个
+   * 周期本来就要调它）：它无条件取整棵树，因此不会被读路径上的新鲜度 TTL 挡住。
+   * 一轮只做一次、按实例去重——判定过程会对每个墓碑逐面 stat，若把刷新放进判定
+   * 内部，请求数就是「墓碑数 × 副本数」。
+   *
+   * 没有 `createSnapshot` 的后端（纯本地库）退化为 no-op。
+   */
+  private async refreshReplicaSurfaces(reason: string): Promise<void> {
+    if (this.disposed || this.replicaBackends.size === 0) return;
+    const seen = new Set<unknown>();
+    for (const [replicaId, replica] of this.replicaBackends) {
+      const instance = replica?.instance as any;
+      if (!instance || seen.has(instance)) continue;
+      seen.add(instance);
+      if (typeof instance.createSnapshot !== 'function') continue;
+      try {
+        await instance.createSnapshot('/');
+      } catch (err) {
+        log.warn(`[ConfigRepo] align replica ${replicaId} (${reason}) failed:`, err);
+      }
+    }
+  }
+
   private async prefetchReplicaTombstones(minIntervalMs = 0): Promise<void> {
     if (this.disposed || this.replicaBackends.size === 0) return;
     const now = Date.now();
@@ -1053,6 +1108,18 @@ export class ConfigRepo implements IConfigRepo {
     }
     const byPath = new Map<string, TombstoneMeta>(local.map((t) => [t.path, t]));
     let changed = false;
+
+    // 副本实例（L3）的目录列表来自它自己的内存索引，那是在它 ready() 时建的一次
+    // 快照。挂载之后别处 push 上来的墓碑，索引里根本没有，readTombstonesFromFs()
+    // 的 readdir 自然看不见 —— 于是「远端已有墓碑」这条路永远走不通。
+    // 这里在读取前走一次 createSnapshot('/')（同步引擎每周期本来就会调），把视图
+    // 对齐到当前远端，后面 processTombstones() 的 stat 也才拿到同一批事实。
+    // 一轮只对齐一次（函数内部按实例去重），不要放进 per-replica 循环里。
+    try {
+      await this.refreshReplicaSurfaces('tombstone prefetch');
+    } catch (err) {
+      log.warn('[ConfigRepo] align replicas before tombstone prefetch failed:', err);
+    }
 
     for (const [replicaId, replica] of this.replicaBackends) {
       let remote: TombstoneMeta[];
@@ -1283,10 +1350,20 @@ export class ConfigRepo implements IConfigRepo {
    * effectively free for them.
    */
   private async processTombstones(): Promise<void> {
+    // 墓碑文件可能在本进程缓存建立之后才落盘（另一台设备的墓碑刚同步下来、
+    // 调用方直接写了墓碑文件、上一轮 prefetch 刚合并完……）。沿用旧缓存会让
+    // 这一轮直接空转 —— 既不清文件，也不撤销已重建的墓碑。每一轮都按磁盘现状
+    // 重新读一次，这个读是本地的、很便宜。
+    this.invalidateTombstoneCache();
     const tombstones = await this.readTombstones();
     // 每轮重置：`.mtime` 侧车对部分后端不可见，只能用本轮 unlink 结果确认。
     this.tombstoneConfirmations.clear();
     if (tombstones.length === 0) return;
+
+    // 判定前把副本实例（L3）的索引对齐到当前分支头。陈旧索引会让
+    // `isPathRecreatedAfterTombstone()` 的 stat / readdir 读到删除前的旧快照，
+    // 把「已经重建」误判成「没重建」，进而把用户刚恢复的数据删掉。
+    await this.refreshReplicaSurfaces('tombstone pass');
 
     let processed = 0;
     let alreadyDeleted = 0;
@@ -1455,7 +1532,13 @@ export class ConfigRepo implements IConfigRepo {
       try { await fs.unlink(placeholder); } catch { /* 不存在或后端不支持 */ }
     }
     let children: string[] = [];
-    try { children = await fs.readdir(targetPath); } catch { /* 目录可能已消失 */ }
+    try { children = await fs.readdir(targetPath); } catch (err) {
+      // 枚举失败要区分两种：「目录不存在」说明本来就没东西了，可以继续；
+      // 其它错误（限流 / 网络 / 后端索引陈旧导致的意外）说明我们**看不到**目录
+      // 内容，此时不能 rmdir 之后还报「已清干净」—— 那会让墓碑被当成已处理，
+      // 而远端文件其实还在，从此没人清理，墓碑也就永远撤不掉。
+      if (!isNotFoundError(err)) return false;
+    }
     for (const child of children) {
       await this.purgePathOnBackend(fs, `${targetPath}/${child}`);
     }
@@ -1966,6 +2049,8 @@ export class ConfigRepo implements IConfigRepo {
 
   async listConflicts(): Promise<ConflictArchive[]> {
     this.assertNotDisposed();
+    // 刚发生的冲突可能还在归档中：先等落盘，避免调用方看到「同步报了冲突但列表为空」。
+    await this.drainConflictArchives();
 
     const archives: ConflictArchive[] = [];
     const seen = new Set<string>();
@@ -1986,7 +2071,9 @@ export class ConfigRepo implements IConfigRepo {
             new TextDecoder().decode(toUint8Array(raw)),
           );
           seen.add(entry);
-          archives.push(archive);
+          // 以目录名作为 `conflictId`：meta.json 是历史产物（早期版本没写 id），
+          // 列表调用方（UI / readConflictBackup）需要它才能定位备份文件。
+          archives.push({ ...archive, conflictId: archive.conflictId ?? entry });
         } catch {
           // Skip entries without valid meta.json
         }
@@ -2276,7 +2363,7 @@ export class ConfigRepo implements IConfigRepo {
 
         // Register conflict handler
         const conflictHandler: SyncEventHandler = (event: SyncEvent) => {
-          this.handleConflict(event);
+          this.trackConflictArchive(event);
         };
         this.syncEngine.on(pair.pairId, 'conflict', conflictHandler);
         this.trackSyncErrors(desc.id, pair.pairId);
@@ -2953,7 +3040,7 @@ export class ConfigRepo implements IConfigRepo {
 
     // Register conflict handler
     const conflictHandler: SyncEventHandler = (event: SyncEvent) => {
-      this.handleConflict(event);
+      this.trackConflictArchive(event);
     };
     this.syncEngine.on(pair.pairId, 'conflict', conflictHandler);
     this.trackSyncErrors(id, pair.pairId);

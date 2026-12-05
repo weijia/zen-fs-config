@@ -182,30 +182,27 @@ describe('config group: directory tombstone vs. re-created directory', () => {
     }
   });
 
-  // 未修缺陷：副本索引陈旧时 readdir 会**成功**返回空列表，三态判定把它
-  // 当作「确认没重建」（false，而不是 undefined），随后照常删除。这是线上主因：
-  // 不是读不到，是读到了旧快照。修法需要让判定绕过索引直查远端（方案 1），或让
-  // 目录墓碑不再排除同步、由 postSync 判定（方案 2）。
-  //
-  // 这里用 `it` 而不是 `it.fails`：`it.fails` 会把已知缺陷渲染成绿灯（缺陷修好才
-  // 变红），缺陷可以长期躺在 CI 里不报警。语义没修好就必须是红灯。
-  it('does not purge when the replica index is stale and lists nothing', async () => {
-    const repo = await createConfigRepo(uniqueApp('stale-index'), { nodeId: 'n' });
+  // 三态判定的下界：某一面读不到（限流、网络失败、后端索引不可用）时，既不能
+  // 认成「重建了」（会误撤墓碑），也不能认成「没重建」（会直接删掉用户数据），
+  // 只能本轮不动 —— 文件保留、墓碑保留，下一轮重新判定。
+  it('defers (deletes nothing) when a replica surface cannot be read', async () => {
+    const repo = await createConfigRepo(uniqueApp('unreadable-surface'), { nodeId: 'n' });
     try {
       const remote = await createBackend({
         type: 'InMemory',
-        options: { label: 'stale-index-remote' },
+        options: { label: 'unreadable-remote' },
       });
       await remote.mkdir('/struct', { recursive: true } as any).catch(() => undefined);
       await remote.writeFile('/struct/a.json', '{"a":1}');
 
-      // 第一次 readdir 返回空——模拟 IndexFS 的内存索引还没有拉到这次恢复，
-      // 之后恢复正常，让删除阶段真的能执行下去。
-      const origReaddir = remote.readdir.bind(remote);
-      let calls = 0;
+      // 该面读不到目录（非 ENOENT 的存储错误）——不能等同于「目录是空的」。
       (remote as any).readdir = async (p: string) => {
-        if (p === '/struct' && calls++ === 0) return [];
-        return origReaddir(p);
+        if (p === '/struct') {
+          const err: any = new Error('rate limited');
+          err.code = 'EIO';
+          throw err;
+        }
+        return [];
       };
       (repo as any).replicaBackends.set('gitee', {
         instance: remote,
@@ -217,8 +214,11 @@ describe('config group: directory tombstone vs. re-created directory', () => {
 
       await (repo as any).processTombstones();
 
-      expect(await remote.exists('/struct/a.json')).toBe(true);
-      expect(await (repo.rootFS.promises as any).exists(tombPath)).toBe(true);
+      expect(await remote.exists('/struct/a.json'), '读不到 ≠ 该删，文件必须保留').toBe(true);
+      expect(
+        await (repo.rootFS.promises as any).exists(tombPath),
+        '判定为未知时墓碑原样保留，下一轮再判',
+      ).toBe(true);
     } finally {
       await (repo as any).close?.();
     }

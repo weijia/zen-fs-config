@@ -333,20 +333,29 @@ zen-fs-config 内置两个后端（无需安装）：
 另有四种**云后端类型由核心预注册**（首次使用时懒加载）：`GitHub`（`zen-fs-github`）、`Gitee`（`zen-fs-gitee`）、`RemoteStorage`（`zen-fs-remotestoragejs`）、`WebDAV`（`zen-fs-webdav`）。你**无需**为它们调用 `registerBackend`——安装对应包（见「安装」）后，在打包环境里再引入对应的子路径入口（见上文「打包环境里怎么接云后端」），然后把 `type: 'Gitee'` 等传给 `addBackend`/`connect` 即可。`registerBackend` 仅在你需要新增**完全自定义**的后端或覆盖内置注册时才用到——覆盖时请写字面量 `import()`，因为变量形式正是打包器解析不了的那种写法：
 
 ```typescript
-import { registerBackend } from 'zen-fs-config';
+import { registerBackend, wrapZenFSFileSystem } from 'zen-fs-config';
 
-// 示例：用自定义工厂覆盖内置的 Gitee 注册
+// 索引型后端（只有 tree 快照、没有 readFile）→ 包适配器
 registerBackend('Gitee', async (options) => {
   const { Gitee } = await import('zen-fs-gitee'); // 字面量，打包器可见
-  return Gitee.create(options);
+  return wrapZenFSFileSystem({
+    backend: Gitee,
+    token: options.token,
+    owner: options.owner,
+    repo: options.repo,
+    branch: options.branch,
+    writeFileReplaces: true, // 仅当后端 writeFile 是「整块替换」时才声明
+  });
 });
 
-// 示例：新增一个自定义后端（如 S3）
+// 对象型后端（自己就实现了 readFile/writeFile/…）→ 直接返回实例
 registerBackend('S3Bucket', async (options) => {
-  const { S3Bucket } = await import('@zenfs/core');
-  return S3Bucket.create(options);
+  const { S3BucketFS } = await import('zen-fs-s3');
+  return new S3BucketFS(options);
 });
 ```
+
+选哪种由**形态判据**决定：能用一次调用给出全树权威快照（索引型，包适配器），还是只有按目录/按文件的原子操作（对象型，直接返回实例）——详见 `CONTRACT.zh-CN.md` §2.4。
 
 如果你只是想换个加载方式、不想接管元数据，用更窄的 helper：
 
@@ -356,22 +365,6 @@ registerGiteeBackend(() => import('zen-fs-gitee'));
 ```
 
 可用的 helper：`registerGiteeBackend`、`registerGithubBackend`、`registerRemoteStorageBackend`、`registerWebdavBackend`，都接受可选的 loader 参数；不传则沿用内置懒加载（`<script>` 页面的 UMD 全局回退依然有效）。
-
-```typescript
-import { registerBackend } from 'zen-fs-config';
-
-// 示例：用自定义工厂覆盖内置的 Gitee 注册
-registerBackend('Gitee', async (options) => {
-  const { Gitee } = await import('zen-fs-gitee');
-  return Gitee.create(options);
-});
-
-// 示例：新增一个自定义后端（如 S3）
-registerBackend('S3Bucket', async (options) => {
-  const { S3Bucket } = await import('@zenfs/core');
-  return S3Bucket.create(options);
-});
-```
 
 ## 架构概览
 

@@ -306,6 +306,11 @@ export async function wrapZenFSFileSystem(config: any, label?: string): Promise<
     return 'backend';
   })();
 
+  // 后端是否自带「整块替换」的 writeFile。必须显式声明，不能靠方法名探测：
+  // 有的后端 writeFile 同样是合并语义（@zenfs/dom 的 FileSystemAccess 用
+  // `createWritable({ keepExistingData: true })`），探测会静默留尾。
+  const writeFileReplaces: boolean = (config as any)?.writeFileReplaces === true;
+
   // --- onChange 推送：本地写入时通知 sync 引擎 ---
   let changeCallback: (() => void) | null = null;
 
@@ -331,10 +336,25 @@ export async function wrapZenFSFileSystem(config: any, label?: string): Promise<
 
   const backend: BackendInstance = {
     async readFile(path: string, ...args: any[]): Promise<any> {
+      // 契约 §3.3：同实例的读必须先等该路径的在途写结算。B 类写路径是
+      // unlink → createFile → write，中间有一个 size = 0 的窗口；此时 stat 会
+      // 报 0，read 拿到 0 字节，直接返回空串就把"正在写"误判成"已被清空"
+      // （墓碑被读成空 body 的成因）。
+      const pendingWrite = writeQueues.get(path);
+      if (pendingWrite) await pendingWrite.catch(() => undefined);
+
       const st = await isolatedFS.stat(path);
       const size = st.size;
       const buf = new Uint8Array(size);
-      await isolatedFS.read(path, buf, 0, size);
+      const readResult = await isolatedFS.read(path, buf, 0, size);
+      // 契约 §3.6：stat 说有内容、底层实际给出 0 字节 → EIO，不得返回空串。
+      // 只有底层明确返回字节数时才判定（zenfs 的 StoreFS 不返回，靠它自己抛）。
+      const bytesRead = typeof readResult === 'number' ? readResult : buf.byteLength;
+      if (size > 0 && bytesRead === 0) {
+        const err: any = new Error(`EIO: read returned 0 of ${size} bytes, '${path}'`);
+        err.code = 'EIO';
+        throw err;
+      }
       // 兼容三种调用形态：'utf-8' / 'utf8' / { encoding }。只认 'utf-8' 会让
       // 传 'utf8' 的调用方拿到 Uint8Array（JSON.parse 直接抛错，且静默跳过），
       // onenav 文件浏览器就踩过这个坑。
@@ -362,6 +382,15 @@ export async function wrapZenFSFileSystem(config: any, label?: string): Promise<
       const bytes = new Uint8Array(source);
       traceWrite(backendLabel, 'writeFile', path, bytes, _options?.mtime);
       await runExclusive(path, async () => {
+        // 契约 §3.2：后端声明了「writeFile = 整块替换」就透传，一次请求写完，
+        // 不存在 unlink → createFile → write 之间的 0 字节窗口（§3.3 的成因）。
+        const native = isolatedFS as any;
+        if (writeFileReplaces && typeof native.writeFile === 'function') {
+          // 契约 §3.4 把 mtime 的责任放在后端：声明了 writeFileReplaces 的后端
+          // 必须自己处理 `{ mtime }`（Gitee 落到 `.mtime` sidecar）。
+          await native.writeFile(path, bytes, _options);
+          return;
+        }
         // Ensure parent dir exists
         const parts = path.split('/').filter(Boolean);
         parts.pop();
@@ -797,6 +826,9 @@ export function registerGiteeBackend(
       repo: options.repo,
       branch: options.branch,
       baseUrl: options.baseUrl || undefined,
+      // zen-fs-gitee ≥1.3.3：writeFile 一次 updateFile/createFile 写全量（契约 §3.1），
+      // 因此可以透传，不必让适配器用 unlink+createFile+write 合成。
+      writeFileReplaces: true,
     });
   }, GITEE_BACKEND_METADATA);
 }

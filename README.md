@@ -377,14 +377,29 @@ zen-fs-config bundles two built-in backends (no install needed):
 Three **cloud backend types are pre-registered by the core** (lazy-loaded on first use): `GitHub` (`zen-fs-github`), `Gitee` (`zen-fs-gitee`), `RemoteStorage` (`zen-fs-remotestoragejs`), plus `WebDAV` (`zen-fs-webdav`). You do **not** need to call `registerBackend` for them — install the matching package (see Installation), then in a bundler app import the matching subpath entry (see "Cloud backends in a bundler") and pass `type: 'Gitee'`, etc. to `addBackend`/`connect`. `registerBackend` is only needed to add a *fully custom* backend or to override a built-in registration — and when overriding, write a **literal** `import()`, because a variable specifier is exactly what bundlers cannot resolve:
 
 ```typescript
-import { registerBackend } from 'zen-fs-config';
+import { registerBackend, wrapZenFSFileSystem } from 'zen-fs-config';
 
-// Example: override the built-in Gitee registration with a custom factory
+// Index-shaped backend (tree snapshot only, no readFile) → wrap it in the adapter
 registerBackend('Gitee', async (options) => {
   const { Gitee } = await import('zen-fs-gitee'); // literal specifier — bundler can see it
-  return Gitee.create(options);
+  return wrapZenFSFileSystem({
+    backend: Gitee,
+    token: options.token,
+    owner: options.owner,
+    repo: options.repo,
+    branch: options.branch,
+    writeFileReplaces: true, // only when the backend's writeFile really replaces the whole file
+  });
+});
+
+// Object-shaped backend (already implements readFile/writeFile/…) → return the instance
+registerBackend('S3Bucket', async (options) => {
+  const { S3BucketFS } = await import('zen-fs-s3');
+  return new S3BucketFS(options);
 });
 ```
+
+Which one applies is decided by the **shape rule**: one call that yields an authoritative whole-tree snapshot (index-shaped → wrap) versus only per-directory / per-file atomic operations (object-shaped → return the instance). See `CONTRACT.zh-CN.md` §2.4.
 
 Prefer the narrower helper when you only want to supply the loader — metadata stays owned by the library:
 

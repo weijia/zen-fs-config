@@ -246,16 +246,21 @@ describe('directory tombstones', () => {
       await fs.writeFile('/data/old/a.txt', 'a');
     }
 
-    const fsAny: any = local;
-    const origStat = fsAny.stat.bind(fsAny);
-    fsAny.stat = async (p: string) => {
-      const s: any = await origStat(p);
-      if (p.startsWith('/data/old/')) {
-        // 子文件是删除之前写入的：真实 mtime 远早于 deletedAt。
-        return { ...s, mtimeMs: Date.now() - 60_000, isDirectory: () => false, mode: s.mode };
-      }
-      return s; // 目录自身保持「现在」的合成 mtime
-    };
+    // 两个面都要模拟：这是「删除之前就存在的残留副本」，所以两个面上的子文件
+    // mtime 都早于 deletedAt，只有目录自身的 mtime 是合成的 now。判定会看全部
+    // 可见面，任何一个面的子文件 mtime 落在删除之后就足以构成重建证据。
+    for (const fs of [local, target]) {
+      const fsAny: any = fs;
+      const origStat = fsAny.stat.bind(fsAny);
+      fsAny.stat = async (p: string) => {
+        const s: any = await origStat(p);
+        if (p.startsWith('/data/old/')) {
+          // 子文件是删除之前写入的：真实 mtime 远早于 deletedAt。
+          return { ...s, mtimeMs: Date.now() - 60_000, isDirectory: () => false, mode: s.mode };
+        }
+        return s; // 目录自身保持「现在」的合成 mtime
+      };
+    }
 
     const store = new TombstoneStore(local, 'local:g');
     await store.write({ ...dirTombstone, path: '/data/old', deletedAt: Date.now() - 5_000 });

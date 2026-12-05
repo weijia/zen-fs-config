@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zen-fs 生态 · 跨包类图</title>
+<style>
+  :root{
+    --ink:#1f2937; --muted:#64748b; --line:#e2e8f0; --bg:#f7f8fa;
+    --api:#7c3aed; --cfg:#2563eb; --sync:#0d9488; --store:#d97706;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}
+  header{padding:20px 28px 12px;}
+  h1{margin:0;font-size:19px;font-weight:650;letter-spacing:.2px}
+  .sub{margin-top:4px;color:var(--muted);font-size:12.5px}
+  .bar{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;
+    padding:5px 11px;font-size:12.5px;cursor:pointer}
+  button:hover{border-color:#cbd5e1;background:#fbfdff}
+  .hint{color:var(--muted);font-size:12px}
+  .viewport{overflow:auto;padding:8px 24px 28px}
+  .canvas{position:relative;width:1660px;height:1120px;transform-origin:top left}
+  svg.lines{position:absolute;inset:0;width:1660px;height:1120px;z-index:0;pointer-events:none}
+  .node{position:absolute;z-index:1;background:#fff;border:1px solid var(--line);
+    border-radius:10px;box-shadow:0 1px 2px rgba(15,23,42,.04);padding:9px 11px 10px;
+    transition:box-shadow .15s,border-color .15s,opacity .15s}
+  .node .ttl{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+  .node .name{font-weight:650;font-size:13.5px;letter-spacing:.1px}
+  .node .badge{font-size:10.5px;padding:1px 6px;border-radius:999px;color:#fff;font-weight:600}
+  .node .path{font-size:10.5px;color:var(--muted);margin-top:1px}
+  .node ul{margin:6px 0 0;padding:0;list-style:none;border-top:1px dashed #eef2f7;padding-top:6px}
+  .node li{font-size:11.5px;color:#334155;margin:1.5px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .node li b{font-weight:600;color:#0f172a}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;margin-top:14px;color:var(--muted);font-size:11.5px}
+  .legend i{display:inline-block;width:26px;height:0;border-top:2px solid #64748b;vertical-align:middle;margin-right:6px}
+  .legend i.d{border-top-style:dashed;border-top-color:#94a3b8}
+  .legend i.x{border-top:2px dotted #cbd5e1}
+  footer{padding:0 28px 26px;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>zen-fs 生态 · 跨包类图</h1>
+  <div class="sub">配置组 + 数据组为主线，右侧展开同步引擎、缓存层与各后端。单包细节见同目录 <code>class-diagram.html</code>。</div>
+  <div class="bar">
+    <button data-zoom="0.6">60%</button>
+    <button data-zoom="0.8">80%</button>
+    <button data-zoom="1">100%</button>
+    <button data-fit>适应宽度</button>
+    <span class="hint">悬停任意类，只看与它相关的连线</span>
+  </div>
+</header>
+
+<div class="viewport" id="viewport">
+  <div class="canvas" id="canvas">
+    <svg class="lines" id="lines" viewBox="0 0 1660 1120" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#64748b"></path>
+        </marker>
+        <marker id="arrowD" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"></path>
+        </marker>
+      </defs>
+    </svg>
+  </div>
+</div>
+
+<div class="viewport" style="padding-top:0">
+  <div class="legend">
+    <span><i></i>组合 / 强依赖</span>
+    <span><i class="d"></i>工厂产出 / 可选装配</span>
+    <span><i class="x"></i>已弃用实现</span>
+    <span>紫色=API 层 · 蓝色=配置核心 · 青色=同步引擎 · 橙色=存储与后端</span>
+  </div>
+  <footer>
+    读法：左→右是「调用/装配」方向。ConfigRepo 拥有一个 ZenFSSync，每个副本是一条 SyncPair（source=本地主存 fullFS，target=副本适配后的 SyncableFS）；
+    AppDataGroupImpl 拥有自己的 ZenFSSync 和元数据三件套，但它的副本没有经过 wrapWithCache。
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var COLORS = { api: "#7c3aed", cfg: "#2563eb", sync: "#0d9488", store: "#d97706" };
+
+  var nodes = [
+    { id: "a1", x: 32,  y: 56,  w: 236, c: "api",   name: "AppRepoImpl",       path: "api-v2.ts:275", badge: "implements AppRepo",
+      lines: ["Connect V2 应用门面", "fs / addBackend", "dataGroups 枚举"] },
+    { id: "a2", x: 32,  y: 210, w: 236, c: "api",   name: "DataGroupImpl",     path: "api-v2.ts:478", badge: "implements DataGroup",
+      lines: ["数据组门面", "addBackend → 委托 group", "onSyncEvent 订阅"] },
+
+    { id: "b1", x: 306, y: 56,  w: 310, c: "cfg",   name: "ConfigRepo",        path: "config-repo.ts:471", badge: "implements IConfigRepo",
+      lines: ["cachedFS：IDB 主存（config）", "fullFS / fs / rootFS（chroot）", "syncEngine：ZenFSSync", "setupSync() / setupReplica()", "createAppDataGroup()"] },
+    { id: "b2", x: 306, y: 340, w: 310, c: "cfg",   name: "AppDataGroupImpl",  path: "config-repo.ts:4498", badge: "implements AppDataGroup",
+      lines: ["localFS：IDB 主存（data）", "syncEngine：ZenFSSync（独立）", "addBackend() / runRemoteSetup()", "<b>副本不经 wrapWithCache</b>"] },
+    { id: "b3", x: 306, y: 620, w: 310, c: "cfg",   name: "DataSyncGroup",     path: "data-sync-group.ts:72", badge: "deprecated", badgeGrey: true,
+      lines: ["独立 createDataSyncGroup（已弃用）", "_registerBackend() 裸实例建对", "与 AppDataGroupImpl 重复实现"] },
+    { id: "b4", x: 306, y: 800, w: 310, c: "store", name: "元数据三件套",      path: "group-meta.ts:836 / 1129 / 1191",
+      lines: ["TombstoneStore · VersionStore · ConflictStore", "存于 localFS/.meta/*", "墓碑保留 7 天，确认后 GC"] },
+
+    { id: "c1", x: 664, y: 210, w: 290, c: "sync",  name: "SyncableFS",        path: "zen-fs-sync/src/types.ts:40", badge: "interface",
+      lines: ["readdir / stat / readFile / writeFile", "mkdir / unlink / getRevision", "可选 shouldSync? / createSnapshot?"] },
+    { id: "c2", x: 664, y: 400, w: 290, c: "sync",  name: "ZenFSSync",         path: "zen-fs-sync.ts:20",
+      lines: ["addPair() / removePair()", "sync() / syncAll() / watch()", "onRemotePoll → shouldSync()"] },
+    { id: "c3", x: 664, y: 580, w: 290, c: "sync",  name: "SyncPair",          path: "sync-pair.ts:45",
+      lines: ["source / target：SyncableFS", "prevSrcSnap / prevTgtSnap（仅内存）", "preSyncHook / postSyncHook", "syncBidirectional() 先建两端快照"] },
+    { id: "c4", x: 664, y: 830, w: 136, c: "sync",  name: "IncrementalDetector", path: "detector/incremental.ts:15", lines: ["实现 ChangeDetector"] },
+    { id: "c5", x: 814, y: 830, w: 140, c: "sync",  name: "DefaultConflictResolver", path: "strategy/default.ts:12", lines: ["实现 ConflictResolver"] },
+
+    { id: "d1", x: 992, y: 56,  w: 236, c: "cfg",   name: "backendToSyncableFS()", path: "adapters.ts:48",
+      lines: ["BackendInstance → SyncableFS", "转发 getRevision / shouldSync", "createSnapshot 被缓存层吞掉"] },
+    { id: "d2", x: 992, y: 196, w: 236, c: "cfg",   name: "wrapWithCache()",   path: "cache-wrapper.ts:27",
+      lines: ["CachedFileSystem + IdbCacheStore", "前缀 zen-fs-config:<id>:", "ttlMs 默认 0", "只转发 shouldSync / mtime", "<b>未转发 createSnapshot</b>"] },
+    { id: "d3", x: 992, y: 420, w: 236, c: "cfg",   name: "createBackend()",   path: "backend-registry.ts:133",
+      lines: ["按 type 实例化裸后端", "remotestorage / webdav", "gitee / github / folder"] },
+
+    { id: "e1", x: 1266, y: 56,  w: 340, c: "store", name: "CachedFileSystem",  path: "zen-fs-cache/src/cached-file-system.ts:46",
+      lines: ["ttlMs=0 → 每次读先 getRevision", "readdir / stat / readFile / writeFile", "<b>exists() 绕过自身 store</b>", "包装裸后端；无 createSnapshot"] },
+    { id: "e2", x: 1266, y: 270, w: 250, c: "store", name: "CacheStore",        path: "cache-store.ts", badge: "interface",
+      lines: ["get / set / del / keys / clear"] },
+    { id: "e3", x: 1266, y: 372, w: 250, c: "store", name: "IdbCacheStore / MemoryCacheStore", path: "cache-store.ts:58 / 8",
+      lines: ["IndexedDB 持久化 / 会话内存"] },
+    { id: "e4", x: 1266, y: 490, w: 340, c: "store", name: "RemoteStorageFileSystem", path: "RemoteStorageFileSystem.ts:49", badge: "extends FileSystem",
+      lines: ["dirListingCache：5 分钟 TTL", "existenceCache：正向 5min / 负向 1min", "snapshot + mtime sidecar", "shouldSync()：比较 syncRootPath 根 ETag"] },
+    { id: "e5", x: 1266, y: 700, w: 340, c: "store", name: "SyncableWebDAVFS / WebDAVFS", path: "syncable-webdav-fs.ts:122 / webdav-fs.ts:79",
+      lines: ["rootFingerprint() / shouldSync()", "createSnapshot()：PROPFIND Depth=infinity"] },
+    { id: "e6", x: 1266, y: 850, w: 340, c: "store", name: "GiteeFS",           path: "gitee-fs.ts:59", badge: "extends IndexFS",
+      lines: ["文件级 blob SHA → getRevision", "getLatestCommitSha() / createSnapshot()"] },
+    { id: "e7", x: 1266, y: 985, w: 340, c: "store", name: "GithubFS",          path: "github-fs.ts:14", badge: "extends IndexFS",
+      lines: ["shaCache / getFileSha()", "无 shouldSync，无 createSnapshot"] }
+  ];
+
+  var edges = [
+    { f: "a1", t: "b1", r: "gx", gx: 288, label: "使用", kind: "solid" },
+    { f: "a2", t: "b2", r: "gx", gx: 288, label: "委托", kind: "solid" },
+    { f: "b1", t: "b2", r: "v",  label: "0..*", kind: "solid" },
+    { f: "b1", t: "c2", r: "gx", gx: 646, label: "syncEngine", kind: "solid" },
+    { f: "b2", t: "c2", r: "gx", gx: 646, label: "独立引擎", kind: "solid" },
+    { f: "b2", t: "b4", r: "gx", gx: 288, label: "owns", kind: "solid" },
+    { f: "b1", t: "d1", r: "h",  label: "启动装配", kind: "dashed" },
+    { f: "b1", t: "d2", r: "gx", gx: 976, label: "", kind: "dashed" },
+    { f: "d1", t: "c1", r: "gx", gx: 976, label: "", kind: "dashed" },
+    { f: "d1", t: "e1", r: "h",  label: "", kind: "solid" },
+    { f: "d2", t: "e1", r: "gx", gx: 1250, label: "", kind: "dashed" },
+    { f: "d3", t: "e4", r: "gx", gx: 1252, label: "实例化", kind: "dashed" },
+    { f: "c3", t: "c1", r: "v",  label: "source / target", kind: "solid" },
+    { f: "c2", t: "c3", r: "v",  label: "1..*", kind: "solid" },
+    { f: "c3", t: "c4", r: "v",  label: "", kind: "solid" },
+    { f: "c3", t: "c5", r: "v",  label: "", kind: "solid" },
+    { f: "e1", t: "e2", r: "v",  label: "store", kind: "solid" },
+    { f: "e2", t: "e3", r: "v",  label: "", kind: "dashed" },
+    { f: "b3", t: "b2", r: "v",  label: "同一接口的旧实现", kind: "dot" }
+  ];
+
+  var canvas = document.getElementById("canvas");
+  var svg = document.getElementById("lines");
+  var NS = "http://www.w3.org/2000/svg";
+  var boxes = {};
+
+  nodes.forEach(function (n) {
+    var el = document.createElement("div");
+    el.className = "node";
+    el.style.left = n.x + "px";
+    el.style.top = n.y + "px";
+    el.style.width = n.w + "px";
+    el.style.borderTop = "3px solid " + COLORS[n.c];
+
+    var head = '<div class="ttl"><span class="name">' + n.name + "</span>";
+    if (n.badge) {
+      head += '<span class="badge" style="background:' + (n.badgeGrey ? "#94a3b8" : COLORS[n.c]) + '">' + n.badge + "</span>";
+    }
+    head += "</div>";
+    var path = '<div class="path">' + n.path + "</div>";
+    var list = "<ul>" + n.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>";
+    el.innerHTML = head + path + list;
+    canvas.appendChild(el);
+    boxes[n.id] = { x: n.x, y: n.y, w: n.w, h: el.offsetHeight, el: el };
+  });
+
+  function anchor(rect, side) {
+    if (side === "r") return { x: rect.x + rect.w, y: rect.y + rect.h / 2 };
+    if (side === "l") return { x: rect.x, y: rect.y + rect.h / 2 };
+    if (side === "t") return { x: rect.x + rect.w / 2, y: rect.y };
+    return { x: rect.x + rect.w / 2, y: rect.y + rect.h };
+  }
+
+  function buildPath(e) {
+    var s = boxes[e.f], t = boxes[e.t], p = [], labelPos;
+    if (e.r === "h") {
+      var toRight = (t.x + t.w / 2) > (s.x + s.w / 2);
+      var a = anchor(s, toRight ? "r" : "l");
+      var b = anchor(t, toRight ? "l" : "r");
+      if (Math.abs(a.y - b.y) < 2) { p = [a, b]; }
+      else {
+        var mx = (a.x + b.x) / 2;
+        p = [a, { x: mx, y: a.y }, { x: mx, y: b.y }, b];
+      }
+      labelPos = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 - 6 };
+    } else if (e.r === "v") {
+      var down = (t.y + t.h / 2) > (s.y + s.h / 2);
+      var a1 = anchor(s, down ? "b" : "t");
+      var b1 = anchor(t, down ? "t" : "b");
+      p = [a1, b1];
+      labelPos = { x: (a1.x + b1.x) / 2 + 8, y: (a1.y + b1.y) / 2 };
+    } else if (e.r === "gx") {
+      var sRight = e.gx > (s.x + s.w / 2);
+      var tRight = e.gx > (t.x + t.w / 2);
+      var a2 = anchor(s, sRight ? "r" : "l");
+      var b2 = anchor(t, tRight ? "r" : "l");
+      p = [a2, { x: e.gx, y: a2.y }, { x: e.gx, y: b2.y }, b2];
+      labelPos = { x: a2.x + (sRight ? 10 : -10), y: a2.y - 7, anchor: sRight ? "start" : "end" };
+    } else {
+      var a3 = anchor(s, "r");
+      var b3 = anchor(t, "r");
+      var gxr = 1620;
+      p = [a3, { x: gxr, y: a3.y }, { x: gxr, y: b3.y }, b3];
+      labelPos = { x: gxr - 8, y: (a3.y + b3.y) / 2 };
+    }
+    return { points: p, labelPos: labelPos };
+  }
+
+  edges.forEach(function (e) {
+    var built = buildPath(e);
+    var pts = built.points;
+    var d = pts.map(function (pt, i) { return (i ? "L" : "M") + pt.x.toFixed(1) + "," + pt.y.toFixed(1); }).join(" ");
+    var path = document.createElementNS(NS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", e.kind === "solid" ? "#64748b" : (e.kind === "dot" ? "#94a3b8" : "#94a3b8"));
+    path.setAttribute("stroke-width", e.kind === "solid" ? "1.6" : "1.3");
+    if (e.kind === "dashed") path.setAttribute("stroke-dasharray", "5 4");
+    if (e.kind === "dot") path.setAttribute("stroke-dasharray", "2 4");
+    path.setAttribute("marker-end", e.kind === "solid" ? "url(#arrow)" : "url(#arrowD)");
+    path.setAttribute("data-f", e.f);
+    path.setAttribute("data-t", e.t);
+    svg.appendChild(path);
+
+    if (e.label) {
+      var txt = document.createElementNS(NS, "text");
+      txt.setAttribute("x", built.labelPos.x);
+      txt.setAttribute("y", built.labelPos.y);
+      txt.setAttribute("fill", "#64748b");
+      txt.setAttribute("font-size", "10.5");
+      txt.setAttribute("font-family", "inherit");
+      txt.setAttribute("text-anchor", built.labelPos.anchor || "middle");
+      txt.setAttribute("paint-order", "stroke");
+      txt.setAttribute("stroke", "#f7f8fa");
+      txt.setAttribute("stroke-width", "3");
+      txt.setAttribute("data-f", e.f);
+      txt.setAttribute("data-t", e.t);
+      txt.textContent = e.label;
+      svg.appendChild(txt);
+    }
+  });
+
+  // hover highlight
+  Object.keys(boxes).forEach(function (id) {
+    var el = boxes[id].el;
+    el.addEventListener("mouseenter", function () {
+      var lines = svg.querySelectorAll("path, text");
+      for (var i = 0; i < lines.length; i++) {
+        var f = lines[i].getAttribute("data-f"), t = lines[i].getAttribute("data-t");
+        lines[i].style.opacity = (f === id || t === id) ? "1" : "0.08";
+      }
+      Object.keys(boxes).forEach(function (other) {
+        boxes[other].el.style.opacity = other === id ? "1" : "0.55";
+        boxes[other].el.style.boxShadow = other === id ? "0 0 0 2px rgba(37,99,235,.18),0 2px 6px rgba(15,23,42,.06)" : "";
+      });
+    });
+    el.addEventListener("mouseleave", function () {
+      var lines = svg.querySelectorAll("path, text");
+      for (var i = 0; i < lines.length; i++) lines[i].style.opacity = "1";
+      Object.keys(boxes).forEach(function (other) {
+        boxes[other].el.style.opacity = "1";
+        boxes[other].el.style.boxShadow = "";
+      });
+    });
+  });
+
+  // zoom
+  var scale = 1;
+  function applyScale() { canvas.style.transform = "scale(" + scale + ")"; }
+  document.querySelectorAll("[data-zoom]").forEach(function (b) {
+    b.addEventListener("click", function () { scale = parseFloat(b.getAttribute("data-zoom")); applyScale(); });
+  });
+  var fit = document.querySelector("[data-fit]");
+  if (fit) fit.addEventListener("click", function () {
+    var vp = document.getElementById("viewport");
+    scale = Math.max(0.35, Math.min(1, (vp.clientWidth - 56) / 1660));
+    applyScale();
+  });
+})();
+</script>
+</body>
+</html>
