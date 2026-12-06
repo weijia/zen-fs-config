@@ -1,6 +1,6 @@
 # zen-fs-config — Design Document
 
-> **Architecture direction (REQUIREMENTS §9 D2)**: the core uses a **GenericSyncGroup base with two type implementations** — `config-sync` (versioning/tombstone/conflict + hosts `.meta/app-data-groups/`) and `data-sync` (plain file sync, always governed as an app-data-group under config-sync via `ConfigRepo.createAppDataGroup`); **backend-type management and data-backend info persistence stay in the core `zen-fs-config` (UI is presentation-only)**. This document describes the **current implementation (two classes)**; the target architecture follows D2.
+> **Architecture direction (REQUIREMENTS §9 D2)**: the core uses a **GenericSyncGroup base with two type implementations** — `config-sync` (versioning/tombstone/conflict + hosts `.meta/app-data-groups/`) and `data-sync` (plain file sync with tombstones, no versioning or conflict archives by default; always governed as an app-data-group under config-sync via `ConfigRepo.createAppDataGroup`); **backend-type management and data-backend info persistence stay in the core `zen-fs-config` (UI is presentation-only)**. This document describes the **current implementation (two classes)**; the target architecture follows D2.
 
 ## 1. Overview
 
@@ -169,6 +169,7 @@ group wiring instead of syncing the marker.
 /
 ├─ .meta/                               [group.json excluded from sync]
 │  ├─ group.json                        Descriptor { schemaVersion:2, kind:"data", id, instanceId?, name?, features }
+│  ├─ tombstones/                       Delete markers (one JSON per tombstoned path)
 │  └─ backends/                         Data backend topology (one file per backend)
 │     ├─ gitee-data-1.json              { id, type, options, description }
 │     └─ gitee-data-2.json
@@ -181,7 +182,12 @@ group wiring instead of syncing the marker.
       └─ config.json
 ```
 
-A data-sync group has a much simpler structure: no version sidecars, no tombstones, no conflict archives — just raw data files and a minimal `.meta/` for backend topology and group type identification.
+A data-sync group keeps the raw data files plus a minimal `.meta/` for backend topology, tombstones and group type identification. It is thinner than config-sync — **no version sidecars, no conflict archives** — but **deletes are tombstoned**:
+
+- `DATA_GROUP_DEFAULT_FEATURES` (`src/group-meta.ts`) is `{ tombstones: true, versions: false, conflicts: false, configHost: false, appData: true }`.
+- `delete()` writes a `TombstoneMeta` via `TombstoneStore` (`src/data-sync-group.ts`). A standalone group has no sync hooks, so the tombstoned path is also purged directly on every connected backend.
+- No conflict archive is ever written for a data group. The class constructs a `ConflictStore` and exposes `listConflicts` / `resolveConflict` / `readConflictBackup`, but nothing in `DataSyncGroup` calls `ConflictStore.archive()` — the only caller is `ConfigRepo` (`src/config-repo.ts`), and the pair is registered with just `direction` + `conflictStrategy` (`addBackend`, `src/data-sync-group.ts`), with no subscription to the engine's conflict event.
+- Sync pairs run with `conflictStrategy: 'source-wins'`: if the same path changed on both sides, the target side is overwritten and **the losing version is dropped, not archived**.
 
 ### 3.3 Directory Semantics (Config-Sync Group)
 
