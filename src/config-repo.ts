@@ -6022,6 +6022,11 @@ class AppDataGroupImpl implements AppDataGroup {
       direction: SyncDirection.BiDirectional,
       conflictStrategy: 'source-wins' as any,
       pollIntervalMs: this._pollIntervalMs,
+      // 数据组里多是「整份重写」的登记表（drive-registry / 书签 / 平台清单）。
+      // 某个客户端只认识自己那几条时会把整份文档按自己的视图重建再写回，
+      // 它的文档是另一端的真子集、mtime 又更新 —— 按 source-wins 会把另一端
+      // 独有的条目整批抹掉。开启后按键取并集，条目级删除走文档的 `deleted` 账本。
+      mergeStaleSubsetDocs: true,
       // `.meta/` is intentionally NOT excluded: tombstones, versions and
       // conflicts must sync, otherwise deletions resurrect on other devices.
       // 但要排除"当前墓碑指向的路径"（与配置组同一张表，实时生效）。
