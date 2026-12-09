@@ -103,6 +103,45 @@ export type {
 
 // Backend registry
 export { registerBackend, unregisterBackend, createBackend, hasBackend, listBackends, getBackendMetadata, listBackendMetadata, getAccountFields, mergeAccountFields, stripAccountFields, backendSupportsAccessMode, wrapZenFSFileSystem } from './backend-registry';
+
+// 内容寻址的后端身份 + 单写者提交的清单（见 BACKEND-KEY.zh-CN.md）。
+export {
+  applyBackendOps,
+  computeBackendKey,
+  dedupeBackends,
+  diffBackendKeys,
+  fnv1a64,
+  identityOptions,
+  parseBackendKey,
+  slugOf,
+  stableStringify,
+  verifyBackendKey,
+} from './backend-key';
+export type { BackendKey, BackendKeyInput, BackendOp, DedupeResult } from './backend-key';
+export {
+  MANIFEST_PATH,
+  MANIFEST_VERSION,
+  ManifestConflictError,
+  commitBackendOps,
+  emptyManifest,
+  legacyIdOf,
+  mergeLegacyDescriptors,
+  parseManifest,
+  projectLegacyFiles,
+  readManifest,
+  serializeManifest,
+  shadowFingerprint,
+} from './backend-manifest';
+export type {
+  BackendManifest,
+  CommitResult,
+  LegacyDescriptor,
+  ManifestEntry,
+  ManifestSnapshot,
+  ParsedManifest,
+  RevisionedTextStore,
+  ShadowFile,
+} from './backend-manifest';
 export type { BackendFactory, BackendInstance, BackendMetadata, BackendParamDef } from './backend-registry';
 
 // inode 发号防护：给 IndexedDB（或任何基于 StoreFS 的 store）补上官方 `allocId` 钩子，
