@@ -525,10 +525,10 @@ registerBackend('InMemory', async (options) => {
 // ---------------------------------------------------------------------------
 
 registerBackend('IndexedDB', async (options) => {
-  const { IndexedDB } = await import('@zenfs/dom');
-
   const storeName = (options.storeName as string) ?? 'zen-fs-config';
   const label = (options.label as string) ?? storeName;
+
+  const { IndexedDB } = await import('@zenfs/dom');
 
   // 见 idb-alloc.ts：withAllocId 会在 create 里先修复解不开的目录槽（原逻辑），
   // 再给 store 挂上官方 `allocId` 钩子，发号不再依赖内存索引 —— 从根上消除
@@ -543,6 +543,30 @@ registerBackend('IndexedDB', async (options) => {
   ],
   defaultOptions: { storeName: '' },
   // identity = IndexedDB store name
+  identityFields: ['storeName'],
+});
+
+// ---------------------------------------------------------------------------
+// Built-in: IndexedDBPath (path-keyed browser store)
+//
+// 见 IDB-PATH-FS.zh-CN.md：路径即 key，没有 inode 表，因此不存在幽灵条目、
+// 撞号覆盖、目录表被内容顶掉这三类故障。默认不启用，由数据组描述符显式选择。
+// ---------------------------------------------------------------------------
+
+registerBackend('IndexedDBPath', async (options) => {
+  const { IdbPathFS } = await import('./idb-path-fs');
+
+  const storeName = (options.storeName as string) || 'zen-fs-path';
+  return new IdbPathFS(storeName);
+}, {
+  type: 'IndexedDBPath',
+  label: 'IndexedDB (path-keyed)',
+  icon: '\u{1F5C2}\u{FE0F}',
+  fields: [
+    { key: 'storeName', label: 'Store Name', type: 'text', placeholder: 'zen-fs-path' },
+  ],
+  defaultOptions: { storeName: '' },
+  // identity = database name
   identityFields: ['storeName'],
 });
 

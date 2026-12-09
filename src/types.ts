@@ -216,6 +216,34 @@ export interface ConfigRepoOptions {
   idbStoreName?: string;
 
   /**
+   * 浏览器里本地主存储的布局（配置组）。
+   *
+   * - `'storefs'`（默认）：老的 StoreFS 布局，库名 `<storeName>`，每节点一个
+   *   4096 字节 inode + 一个数据槽。
+   * - `'path'`：path-keyed 布局，库名 `<storeName>__path`，路径直接当 key，
+   *   没有 inode 表。老库不动、也不再被打开 —— 等价于「这台设备从没缓存过」，
+   *   第一次打开新库为空，需要从远端全量拉一次（配置仓自己的接入凭据是例外，
+   *   它只存在本地，必须手工重配一次）。
+   *
+   * 只在浏览器生效。逃生开关：`globalThis.ZENFS_LOCAL_LAYOUT = 'storefs'`
+   * 可以在不改代码/不降版本的情况下强制回到老布局。
+   */
+  localLayout?: 'path' | 'storefs';
+
+  /**
+   * 浏览器里**数据组**本地主存储的布局。缺省 `'auto'`。
+   *
+   * - `'auto'`：组里有远端后端（数据是副本）就换 path-keyed 新库
+   *   `<storeName>__path`；**一个远端后端都没有**的组仍用老布局 —— 这种组的
+   *   本地库是唯一一份，换库等于让它凭空变空。
+   * - `'path'` / `'storefs'`：强制该布局，不看后端数量。
+   *
+   * 换布局不迁移、不读老库：新库第一次为空，由同步引擎从远端全量拉一次。
+   * 老库原地保留，需要时手工取回。
+   */
+  dataLocalLayout?: 'path' | 'storefs' | 'auto';
+
+  /**
    * Directory for the local primary backend on Node.js (used when IndexedDB is
    * unavailable). Only applies on Node.js; ignored in browsers. Defaults to
    * `$ZEN_FS_CONFIG_HOME` (or `~/.zen-fs-config`) when omitted.

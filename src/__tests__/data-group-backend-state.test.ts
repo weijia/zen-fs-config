@@ -25,6 +25,17 @@ beforeAll(() => {
     }
     return store;
   });
+  // 有远端后端的数据组现在走 path-keyed 布局（`<store>__path`）。这里同样按
+  // storeName 复用 InMemory，等价于「同一个库 = 同一份数据」。
+  registerBackend('IndexedDBPath', async (options) => {
+    const name = String(options.storeName ?? 'default');
+    let store = stores.get(name);
+    if (!store) {
+      store = await createBackend({ type: 'InMemory', options: { label: `idb:${name}` } });
+      stores.set(name, store);
+    }
+    return store;
+  });
 
   const meta = (type: string) => ({
     type,

@@ -109,6 +109,10 @@ export type { BackendFactory, BackendInstance, BackendMetadata, BackendParamDef 
 // 避免 `_populate` 中断后靠 max(_paths)+2 推导导致的 inode 撞号。
 export { withAllocId, attachAllocId, openStoreDb, INO_BLOCK } from './idb-alloc';
 
+// 按路径存文件的本地后端（见 IDB-PATH-FS.zh-CN.md）。不做迁移：本地库一律
+// 视为可丢弃的副本，新库为空就由上层从远端全量拉一次。
+export { IdbPathFS, openPathDb, PATH_STORE, normalizePath, fileKeyOf, dirKeyOf, DIR_MODE, FILE_MODE } from './idb-path-fs';
+
 // 可选后端的注册函数 + 规范元数据。
 // 打包宿主可以调用 `registerGiteeBackend(() => import('zen-fs-gitee'))` 自行接入，
 // 或直接 `import 'zen-fs-config/backends/gitee'`（内部就是同一件事）；

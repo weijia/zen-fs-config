@@ -29,6 +29,17 @@ beforeAll(() => {
     }
     return store;
   });
+  // 有远端后端的数据组走 path-keyed 布局（`<store>__path`）：同样按库名复用一个
+  // InMemory 实例，测试关注的隔离/镜像语义不受布局影响。
+  registerBackend('IndexedDBPath', async (options) => {
+    const name = String(options.storeName ?? 'default');
+    let store = stores.get(name);
+    if (!store) {
+      store = await createBackend({ type: 'InMemory', options: { label: `idb:${name}` } });
+      stores.set(name, store);
+    }
+    return store;
+  });
 
   const meta = (type: string) => ({
     type,

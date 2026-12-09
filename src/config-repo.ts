@@ -503,6 +503,17 @@ export class ConfigRepo implements IConfigRepo {
   readonly rootFS: any;
 
   private cachedFS: MinimalAsyncFS;
+  /**
+   * 本地主存储实际的 backend 类型（`IndexedDB` / `IndexedDBPath` / `Folder` /
+   * `InMemory`）。`getBackends()` 里那行「隐式本地主存储」要按真实类型显示，
+   * 不能靠环境重新推导 —— 布局是 app 显式选的。
+   */
+  localPrimaryTypeName: string = localPrimaryType();
+  /**
+   * 数据组本地主存储的布局策略（见 `CreateConfigRepoOptions.dataLocalLayout`）。
+   * `'auto'`：组里有远端后端就换 path-keyed 库，零后端的组保持老布局。
+   */
+  dataLocalLayout: 'path' | 'storefs' | 'auto' = 'auto';
   private fullFS: SyncableFS;
   private serializer: PathAwareSerializer;
   private syncEngine: ZenFSSync;
@@ -2896,9 +2907,9 @@ export class ConfigRepo implements IConfigRepo {
     const fullList: BackendDescriptor[] = [
       {
         id: LOCAL_IDB_BACKEND_ID,
-        type: localPrimaryType(),
+        type: this.localPrimaryTypeName,
         options: { storeName: '' }, // actual storeName / path is internal
-        description: `Local ${localPrimaryType()} primary (implicit)`,
+        description: `Local ${this.localPrimaryTypeName} primary (implicit)`,
       },
       ...descriptors,
     ];
@@ -4114,7 +4125,7 @@ export class ConfigRepo implements IConfigRepo {
     // 远端根里的 `.meta/group.json` 才是归属的权威记录，所以逐个真读一次：
     // 有主且不是本组 → 拒绝；读不到（且不是「确实不存在」）→ 也拒绝。
     for (const backend of backends) {
-      if (backend.type === localPrimaryType()) continue; // 本地存储没有远端根
+      if (backend.type === localPrimaryType('data')) continue; // 本地存储没有远端根
       let instance: BackendInstance;
       try {
         instance = await withTimeout(
@@ -4392,7 +4403,7 @@ export class ConfigRepo implements IConfigRepo {
     let probeRemote: GroupDescriptor | null = null;
     let probeError: unknown = null;
     try {
-      if (type !== localPrimaryType()) {
+      if (type !== localPrimaryType('data')) {
         probeRemote = await this.readRemoteGroupDescriptor(
           { id: backendId, type, options: mergedOptions },
           probe,
@@ -5772,9 +5783,18 @@ class AppDataGroupImpl implements AppDataGroup {
     // 本地主存储不可用（IndexedDB 记录丢失 / EIO）是**可识别、可修复**的状态，
     // 不能被降级成「组不存在」：抛出带原始 cause 的专用错误，由 UI 提示并重建。
     const storeName = dataGroupLocalStoreName(this.appId, this.groupId);
+    // 布局：有远端后端的组，本地库只是副本 → path-keyed 新库（没有 inode 表）；
+    // 一个远端后端都没有的组，本地库是唯一一份 → 保持老布局，绝不换库。
+    const dataLayout =
+      this.parent.dataLocalLayout === 'auto'
+        ? this._backends.length > 0
+          ? ('path' as const)
+          : ('storefs' as const)
+        : this.parent.dataLocalLayout;
     try {
       const localPrimary = await resolveLocalPrimary(this.appId, 'data', {
         groupId: this.groupId,
+        layout: dataLayout,
         ...(this.groupId === 'default'
           ? {}
           : { idbStoreName: storeName }),
@@ -6813,6 +6833,7 @@ export async function createConfigRepo(
   const localPrimary = await resolveLocalPrimary(appId, 'config', {
     idbStoreName: options.idbStoreName,
     folderPath: options.folderPath,
+    layout: options.localLayout,
   });
   log.log(`[createConfigRepo] Creating local primary (type: ${localPrimary.type})...`);
 
@@ -7044,6 +7065,8 @@ export async function createConfigRepo(
     cacheOptions,
     options.profile,
   );
+  repo.localPrimaryTypeName = localPrimary.type;
+  repo.dataLocalLayout = options.dataLocalLayout ?? 'auto';
 
   // Hydrate the unified handle's display name from the descriptor.
   try {

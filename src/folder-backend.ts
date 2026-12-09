@@ -164,12 +164,40 @@ export interface LocalPrimaryOptions {
    * existing files are neither moved nor deleted).
    */
   groupId?: string;
+  /**
+   * 浏览器里本地主存储用哪种布局：
+   *   - `path`：path-keyed 新库 `<storeName>__path`，没有 inode 表；老库原地不动、
+   *     程序不再打开它（语义上等于「这台设备从没缓存过」，由上层从远端全量拉）；
+   *   - `storefs`：老的 StoreFS 布局 `<storeName>`，行为与历史版本一致。
+   * 不传 = `storefs`。切换布局必须由 app 显式选择，不能替用户决定
+   * （数据组完全可能只在本地有一份，没有远端可重建）。
+   */
+  layout?: 'path' | 'storefs';
+}
+
+/** path-keyed 库的库名。与老库分离，老库原地不动当兜底。 */
+export function pathStoreNameOf(storeName: string): string {
+  return `${storeName}__path`;
+}
+
+/**
+ * 浏览器里该用哪种本地布局。
+ *
+ * 逃生开关：`globalThis.ZENFS_LOCAL_LAYOUT = 'storefs'` 可在不降版本的情况下
+ * 强制回到老布局（调试、线上事故用）。
+ */
+export function resolveBrowserLayout(requested?: 'path' | 'storefs'): 'path' | 'storefs' {
+  const flag = (globalThis as any).ZENFS_LOCAL_LAYOUT;
+  if (typeof flag === 'string' && flag.toLowerCase() === 'storefs') return 'storefs';
+  return requested === 'path' ? 'path' : 'storefs';
 }
 
 /**
  * Resolve the local primary backend descriptor for the current environment.
  *
- * - Browser: `{ type: 'IndexedDB', options: { storeName } }`
+ * - Browser: `{ type: 'IndexedDBPath', options: { storeName: '<name>__path' } }`
+ *   when the caller opts in with `layout: 'path'` (path-keyed, no inode table);
+ *   otherwise the legacy `{ type: 'IndexedDB', options: { storeName } }`.
  * - Node.js: persistent `{ type: 'Folder', options: { path, label } }` **when
  *   persistence is opted in** via `opts.folderPath` or the `ZEN_FS_CONFIG_HOME`
  *   env var; otherwise falls back to an in-memory local primary (backward
@@ -185,6 +213,11 @@ export async function resolveLocalPrimary(
 ): Promise<{ type: string; options: Record<string, unknown> }> {
   if (isBrowserEnv()) {
     const storeName = opts.idbStoreName || `zen-fs-config-${kind}-${appId}`;
+    if (resolveBrowserLayout(opts.layout) === 'path') {
+      // 新库名与老库不同：老库原样留着，程序不再打开它。新库第一次打开必然
+      // 为空 —— 语义上就是「这台设备从没缓存过」，由上层从远端全量拉一次。
+      return { type: 'IndexedDBPath', options: { storeName: pathStoreNameOf(storeName) } };
+    }
     return { type: 'IndexedDB', options: { storeName } };
   }
   const label = `zen-fs-config-${kind}-${appId}`;
@@ -197,8 +230,10 @@ export async function resolveLocalPrimary(
 }
 
 /** The backend type used for the implicit local primary in the current env (default). */
-export function localPrimaryType(): string {
-  if (isBrowserEnv()) return 'IndexedDB';
+export function localPrimaryType(kind: 'config' | 'data' = 'config', options: LocalPrimaryOptions = {}): string {
+  if (isBrowserEnv()) {
+    return resolveBrowserLayout(options.layout) === 'path' ? 'IndexedDBPath' : 'IndexedDB';
+  }
   return process.env.ZEN_FS_CONFIG_HOME ? 'Folder' : 'InMemory';
 }
 
