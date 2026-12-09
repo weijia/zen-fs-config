@@ -68,7 +68,7 @@
     "zen-fs-gitee": "*",
     "zen-fs-github": "*",
     "zen-fs-remotestoragejs": "*",
-    "zen-fs-sync": "^0.4.19",
+    "zen-fs-sync": "^0.4.21",
     "zen-fs-webdav": "*"
   },
   "dependencies": {
@@ -105,7 +105,7 @@
     "zen-fs-gitee": "^1.2.44",
     "zen-fs-github": "^1.1.3",
     "zen-fs-remotestoragejs": "^1.3.27",
-    "zen-fs-sync": "^0.4.19",
+    "zen-fs-sync": "^0.4.21",
     "zen-fs-webdav": "^0.1.9"
   }
 }
