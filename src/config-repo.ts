@@ -71,8 +71,10 @@ import { versionPathFor, incrementVersion, writeVersion, readVersion, sha256 } f
 import { computeBackendKey, type BackendKey, type BackendOp } from './backend-key';
 import {
   commitBackendOps,
+  emptyManifest,
   readManifest,
   legacyIdOf,
+  type BackendManifest,
   type ManifestEntry,
   type ManifestSnapshot,
 } from './backend-manifest';
@@ -578,7 +580,7 @@ export class ConfigRepo implements IConfigRepo {
    * 互相覆盖，远端根的 instanceId 便会反复变化，且全程绕开 claim / 冲突判定。
    * 所以这里固定排除，刷新墓碑排除表时也不得清掉。
    */
-  private static readonly PERMANENT_SYNC_EXCLUSIONS = [GROUP_DESCRIPTOR_FILE];
+  private static readonly PERMANENT_SYNC_EXCLUSIONS = [GROUP_DESCRIPTOR_FILE, BACKEND_MANIFEST_FILE];
   private readonly tombstoneExcludePrefixes: string[] = [...ConfigRepo.PERMANENT_SYNC_EXCLUSIONS];
   private readonly syncFilter: SyncFilter = { excludePrefixes: this.tombstoneExcludePrefixes };
   /**
@@ -2309,6 +2311,17 @@ export class ConfigRepo implements IConfigRepo {
       }
     }));
 
+    // 阶段 1.5：串行地把清单和每个远端对齐，再建同步对。
+    //
+    // 清单不参与文件同步（在 PERMANENT_SYNC_EXCLUSIONS 里），所以「远端有哪些
+    // 后端」只能在这里读回来。串行执行：多个后端同时往同一份本地清单上写，
+    // 后写的会覆盖先写的。
+    for (const desc of wanted) {
+      const entry = prepared.get(desc.id);
+      if (!entry) continue;
+      await this.reconcileManifestWith(entry.instance, desc.id);
+    }
+
     // 阶段 2：按描述符顺序建同步对（addPair 是同步操作，顺序不影响结果）。
     for (const desc of wanted) {
       const entry = prepared.get(desc.id);
@@ -2816,6 +2829,8 @@ export class ConfigRepo implements IConfigRepo {
         `[ConfigRepo] backend manifest committed: revision=${result.manifest.revision} `
         + `backends=${result.manifest.backends.length} ops=${merged.length}`,
       );
+      // 清单不参与文件同步，提交后必须自己推到各副本。
+      await this.pushManifestToAll();
     }
     for (const key of puts.keys()) {
       const landed = result.manifest.backends.find((entry) => entry.key === key);
@@ -2851,6 +2866,115 @@ export class ConfigRepo implements IConfigRepo {
     } catch (err) {
       log.warn('[ConfigRepo] importing legacy descriptors into the manifest failed (retried on next read):', err);
     }
+  }
+
+  /** 已连接的副本实例（清单直读直写用）。 */
+  private connectedReplicas(): Array<{ id: string; instance: any }> {
+    return [...this.replicaBackends].map(([id, replica]) => ({ id, instance: replica.instance }));
+  }
+
+  /** 把本地清单原样推到某个远端，并读回确认。 */
+  private async pushManifestTo(instance: any, label = 'replica'): Promise<boolean> {
+    const text = await this.readTextIfExists(BACKEND_MANIFEST_FILE);
+    if (text === null) return false;
+    const bytes = new TextEncoder().encode(text);
+    try {
+      try { await instance.mkdir(META_DIR); } catch { /* 已存在 / 后端自己会建 */ }
+      await instance.writeFile(BACKEND_MANIFEST_FILE, bytes);
+      const back = await readManifest(instance, BACKEND_MANIFEST_FILE);
+      if (back.text === text) return true;
+      log.warn(`[ConfigRepo] manifest push to ${label} not confirmed (read back differs)`);
+      return false;
+    } catch (err) {
+      log.warn(`[ConfigRepo] manifest push to ${label} failed:`, err);
+      return false;
+    }
+  }
+
+  /** 提交成功后把清单推到所有已连接的副本。 */
+  private async pushManifestToAll(): Promise<void> {
+    for (const { id, instance } of this.connectedReplicas()) {
+      await this.pushManifestTo(instance, id);
+    }
+  }
+
+  /** 采用远端那份清单（远端是更新的/本地还没有）。 */
+  private async adoptManifest(remote: ManifestSnapshot, label: string, reason: string): Promise<void> {
+    if (remote.text === null) return;
+    await this.ensureDir(BACKEND_MANIFEST_FILE);
+    await this.cachedFS.writeFile(BACKEND_MANIFEST_FILE, new TextEncoder().encode(remote.text));
+    // 影子文件与缓存跟着换，避免列表还停在旧值
+    for (const entry of remote.manifest.backends) {
+      await this.writeShadowDescriptorFile(this.entryToDescriptor(entry));
+    }
+    this.backendDescriptorCache = remote.manifest.backends.map((entry) => this.entryToDescriptor(entry));
+    log.log(
+      `[ConfigRepo] adopted backend manifest from ${label} (${reason}): `
+      + `${remote.manifest.backends.length} backends, revision ${remote.manifest.revision}`,
+    );
+  }
+
+  /**
+   * 和某个远端的清单对齐 —— **直读直写，不走文件同步**。
+   *
+   * 清单已经在 `PERMANENT_SYNC_EXCLUSIONS` 里：同步不搬它，所以「远端有哪些
+   * 后端」只能在这里读回来。判定是确定性的，两台设备算出来同一个结果：
+   *
+   *  - 远端没有、本地有 → 推上去（本地是唯一有内容的一方）
+   *  - 本地没有、远端有 → 整份采用（新页面第一次连上，是这条救了远端列表）
+   *  - revision 不同 → 大的赢（它被提交过更多次）
+   *  - revision 相同、内容不同 → `updatedAt` 晚的赢；再相同按文本字典序
+   */
+  private async reconcileManifestWith(instance: any, label = 'replica'): Promise<void> {
+    let remote: ManifestSnapshot;
+    try {
+      remote = await readManifest(instance, BACKEND_MANIFEST_FILE);
+    } catch (err) {
+      if (!isMissingDescriptorError(err)) {
+        log.warn(`[ConfigRepo] reading the manifest of ${label} failed, keeping local:`, err);
+        return;
+      }
+      remote = { manifest: emptyManifest(), text: null, problems: [] };
+    }
+
+    const local = await this.readBackendManifest();
+    if (this.isUnusableManifest(local)) {
+      log.warn(`[ConfigRepo] local manifest is unreadable, not reconciling with ${label}`);
+      return;
+    }
+    if (this.isUnusableManifest(remote)) {
+      // 远端那份坏了：用本地的完整清单覆盖它（这是修，不是丢）
+      log.warn(`[ConfigRepo] manifest on ${label} is unreadable, repairing it from local`);
+      if (local.text !== null) await this.pushManifestTo(instance, label);
+      return;
+    }
+    if (remote.text === null) {
+      if (local.text !== null) await this.pushManifestTo(instance, label);
+      return;
+    }
+    if (local.text === null) {
+      await this.adoptManifest(remote, label, 'local had none');
+      return;
+    }
+    if (remote.text === local.text) return;
+
+    const remoteRevision = remote.manifest.revision;
+    const localRevision = local.manifest.revision;
+    if (remoteRevision > localRevision) {
+      await this.adoptManifest(remote, label, `revision ${remoteRevision} > ${localRevision}`);
+      return;
+    }
+    if (localRevision > remoteRevision) {
+      await this.pushManifestTo(instance, label);
+      return;
+    }
+    const remoteUpdated = remote.manifest.updatedAt ?? 0;
+    const localUpdated = local.manifest.updatedAt ?? 0;
+    if (remoteUpdated > localUpdated || (remoteUpdated === localUpdated && remote.text < local.text)) {
+      await this.adoptManifest(remote, label, 'same revision, deterministic tiebreak');
+      return;
+    }
+    await this.pushManifestTo(instance, label);
   }
 
   // -----------------------------------------------------------------------
@@ -3297,11 +3421,18 @@ export class ConfigRepo implements IConfigRepo {
   ): Promise<string> {
     log.log(`[ConfigRepo] addBackend: creating ${id} (${type})...`);
     const instance = await createBackend({ type, options });
+
+    // 先和这个远端对齐清单：新页面第一次连上时本地还没有基线，直接写会让
+    // 「只有一条、mtime 最新」的清单覆盖远端已有的后端列表。
+    await this.reconcileManifestWith(instance, id);
+
     const syncable = backendToSyncableFS(instance, `${type}(${id})`);
 
     // Save descriptor
     const desc: BackendDescriptor = { id, type, options, description };
     await this.writeBackendDescriptor(desc);
+    // 清单不走同步：新增的这条要自己推送到这个远端。
+    await this.pushManifestTo(instance, id);
 
     // 身份必须在建对之前定好并绑定这个根：没有 descriptor 时不会算 backendCount，
     // 所以这一步放在写描述符之后。冲突就回滚描述符并报错，绝不把别人的根接进来。
