@@ -178,6 +178,28 @@ describe('B5 清单损坏', () => {
   });
 });
 
+describe('D8 回退开关', () => {
+  it("ZENFS_BACKEND_MANIFEST='legacy' 时只写旧文件，不建清单", async () => {
+    const globals = globalThis as Record<string, unknown>;
+    globals.ZENFS_BACKEND_MANIFEST = 'legacy';
+    const repo: any = await createConfigRepo(uniqueApp('legacy'), { nodeId: 'n1' });
+    try {
+      await repo.writeBackendDescriptor({
+        id: 'gitee',
+        type: 'Gitee',
+        options: { owner: 'a', repo: 'b', branch: 'master' },
+      });
+
+      expect(await repo.rootFS.promises.exists('/.meta/backends/gitee.json')).toBe(true);
+      expect(await repo.rootFS.promises.exists(MANIFEST_FILE)).toBe(false);
+      expect((await repo.readAllBackendDescriptors()).map((b: any) => b.id)).toEqual(['gitee']);
+    } finally {
+      delete globals.ZENFS_BACKEND_MANIFEST;
+      await repo.dispose();
+    }
+  });
+});
+
 describe('B6 内容重复', () => {
   it('同内容不同 id 收敛成一条，且不为重复 id 落文件', async () => {
     const repo: any = await createConfigRepo(uniqueApp('dedupe'), { nodeId: 'n1' });

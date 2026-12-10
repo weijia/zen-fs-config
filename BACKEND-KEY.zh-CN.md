@@ -50,14 +50,15 @@ remotestorage:storage.5apps.com/app_data/golf#abafd68b4bc5
 | 重试幂等 | 响应丢失后重发，不产生第二次写入 | `commitBackendOps()`：无变化直接返回，不发写请求 |
 | 收敛幂等 | 任意到达顺序，最终状态一致 | 清单按键升序序列化；去重按 `createdAt → legacyId` 决定 |
 
-六条可测不变量（对应 `src/__tests__/backend-key.test.ts`）：
+七组可测不变量（`src/__tests__/backend-key.test.ts`）：
 
 1. **同内容同键**（K1）：键序、多余字段、默认端点差异都不改变键。
 2. **键不含自身**（K2）：改 `description` / `createdAt` / 旧 id，键不变。
-3. **写入幂等**（K4）：同字节写两次，第二次 `changed=false`。
-4. **删除幂等**（K5）：删不存在的键成功且无操作。
-5. **顺序无关**（K6）：**不同键**之间可交换。
-6. **去重稳定**（K7）：同键多条时保留 `createdAt` 最早者，`createdAt` 相同按 `legacyId` 字典序。
+3. **键可解析自校验**（K3）：`<slug>#<hash12>`；篡改 hash 校验失败。
+4. **写入幂等**（K4）：同字节写两次，第二次 `changed=false`。
+5. **删除幂等**（K5）：删不存在的键成功且无操作。
+6. **顺序无关**（K6）：**不同键**之间可交换。
+7. **去重稳定**（K7）：同键多条时保留 `createdAt` 最早者，`createdAt` 相同按 `legacyId` 字典序。
 
 ### 一条必须说清的反例：幂等 ≠ 可交换
 
@@ -83,11 +84,13 @@ read ──►│ manifest (文本)   │
                │
                ▼
        读回并逐条核对自己的 ops（opsLanded）
-               │没落地 ──► 重读 → 只重放本次 ops → 再写，最多 5 次
+               │没落地 ──► 重读 → 只重放本次 ops → 再写，最多 maxRetries 次
                │全落地
                ▼
         committed=true
 ```
+
+（`maxRetries` 模块默认 5；`config-repo` 接线时传 3 —— 本地盘上的并发窗口很短，三次足够，超过就是真出问题了。）
 
 三条硬约束：
 
@@ -101,44 +104,69 @@ read ──►│ manifest (文本)   │
 
 ## 5. 场景矩阵
 
-### A. 单端变化（本地 / 远端对称）
+### 5.1 身份与引用是两件事
 
-| 场景 | 判定方式 | 结果 |
-| --- | --- | --- |
-| 新增后端 | 集合差 `added` | 清单加一条，`revision+1` |
-| 删除后端 | 集合差 `removed` | 清单少一条；本机 `dispose` 拆对，**不删数据** |
-| 改配置 | 键必然变化 | 表现为「删旧 + 建新」，引用必须同一次提交里迁移；不迁移就悬空 |
-| 两条旧文件内容相同 | `mergeLegacyDescriptors` | 收敛成一条，旧 id 记入 `aliases` |
-| 同名不同内容 | 不同键 | 两条并存，slug 相同、hash 不同 |
+| 概念 | 是什么 | 谁在用 | 会不会变 |
+| --- | --- | --- | --- |
+| **键** `<slug>#<hash12>` | 身份：`type` + `identityFields` 归一后的指纹 | 合并、去重、删旧建新、清单里的唯一键 | 内容变则变（改配置 = 换键） |
+| **legacyId**（`gitee`、`remote-1`…） | 引用：组描述符的 `accountBackendId`、UI 路由、影子文件名 | `getBackends()` 返回的 `id`、`.meta/backends/{id}.json` | 不随内容变，只随条目创建 |
 
-### B. 并发
+规则：
 
-| 场景 | 结果 |
-| --- | --- |
-| A 加 X、B 加 Y | 后写者读回校验失败 → 重读重放 → 两条都在，`revision` 只 +1 |
-| A 删 X、B 改 X | 真冲突：改 = 删旧建新，键不同，两条各自成立（旧键被删、新键存在） |
-| A 改字段 p、B 改字段 q（同键） | **不允许发生**：配置不可变，「改」不存在，只能删旧建新 |
-| A 删 X、B 删 X | 后写者 `changed=false`，不写，`revision` 不变 |
-| 同键不同内容（脏数据） | 解析阶段 `key mismatch` 隔离，不猜哪条对 |
-| 双方持续互相覆盖 | `maxRetries` 耗尽 → 抛 `ManifestConflictError`，远端保留对手那份完整清单，不是半截 |
+- 一个条目 = 一个键，可以有 0 或 1 个 `legacyId`；缺省时用 `legacyIdOf(key)` 派生。
+- 同键多个不同 `legacyId` ⇒ 同一后端的重复描述符，**不是**两个后端：按下面 A5 的赢家规则收敛成一条。
+- 键**不包含** `legacyId`（否则改名就换身份，K2）。
+
+### A. 单端变化（`updateBackends` / `writeBackendDescriptor` / `removeBackend`）
+
+| # | 场景 | 判定 / 落点 | 结果 | 测试 |
+| --- | --- | --- | --- | --- |
+| A1 | 新增一条 | 目标键不在当前集合 → `put` | 清单 +1，`revision+1`，影子文件写入 | B1/B2 |
+| A2 | 原样重提同一份列表 | `applyBackendOps` 判 `changed=false` | **不写**，`revision` 与字节都不变 | B2、M1/M2 |
+| A3 | 删一条 | 当前有、目标没有 → `delete` + 影子文件 `unlink` | 清单少一条；**不写墓碑** | B3 |
+| A4 | 改配置（同 id 换参数） | 键必然变化 → 一批里 `put` 新键 + `delete` 旧键 | 只剩一条，`legacyId` 沿用，键变了 | B4、K「改配置 = 删旧建新」 |
+| A5 | 两条描述符内容相同、id 不同 | 同键 → `pickManifestWinner`：`createdAt` 早者胜，缺失/相同则 `legacyId` 字典序 | 收敛成一条；被并掉的 id **不落影子文件**（否则会被自己反复造出来） | B6、K7、M7 |
+| A6 | slug 相同、内容不同 | hash 不同 | 两条并存 | K「不同仓库/分支 → 不同键」 |
+| A7 | 目标列表只剩本地主存储 | `replicas` 为空 → 全 `delete` | 清单清空，本地主存储不写入清单 | node-config「only local primary」 |
+| A8 | `updateBackends({backends: []})` | 空列表早退 | 什么都不做（不是"删光"） | node-config「no-op for empty list」 |
+
+### B. 并发（两台设备 / 两个进程）
+
+| # | 场景 | 判定 / 落点 | 结果 | 测试 |
+| --- | --- | --- | --- | --- |
+| B1 | A 加 X、B 加 Y（不同键） | 后写者读回发现自己 ops 没全落地 → 重读整份、只重放自己的 ops | 两条都在，后写者 `revision` 只 +1 | M3、K6 |
+| B2 | A 删 X、B 改 X | 改 = 删旧建新，键不同 | 旧键消失、新键存在，两条规则各自成立 | K「改配置 = 删旧建新」、M3 |
+| B3 | A 新增 X、B 删 X（同键） | `put`/`delete` 不可交换 | 真冲突：不做"合并成确定结果"，靠读回校验发现被覆盖 → 重放 → 仍冲突则耗尽报错 | K「同键批次内最后一次生效」、M4 |
+| B4 | A 删 X、B 删 X | 后写者 `changed=false` | 不写，`revision` 不变 | M5 |
+| B5 | 同键不同内容（脏数据/手改） | 解析阶段 `key mismatch` | 隔离该条进 `problems`，其余照常读，不猜哪条对 | M6 |
+| B6 | 双方持续互相覆盖 | `maxRetries` 耗尽 | 抛 `ManifestConflictError`；远端留对手那份完整清单，不是半截 | M4 |
+| B7 | **清单仍走文件同步时的并发写** | 同步层 last-write-wins；读回校验只看得到本地副本 | **可能丢一条**（已知缺口，见第 7 节第 6 条） | 未覆盖（要等"清单直读远端"） |
 
 ### C. 写后校验
 
-| 场景 | 结果 |
-| --- | --- |
-| 第一次写入被覆盖、第二次成功 | 写入两次，`attempts=1`，`revision` 只 +1 |
-| 连续被覆盖 | 按 `maxRetries` 耗尽 → 抛错，远端无半截数据 |
-| 响应丢失后重发 | 内容已一致 → `committed=false`，不产生第二次写入 |
+| # | 场景 | 判定 / 落点 | 结果 | 测试 |
+| --- | --- | --- | --- | --- |
+| C1 | 第一次写入被覆盖、第二次成功 | `opsLanded` 为 false → 重读重放 | 写两次，`attempts=1`，`revision` 只 +1 | M3 |
+| C2 | 连续被覆盖 | 重试耗尽 | 抛错，远端无半截数据 | M4 |
+| C3 | 响应丢失后重发 | 内容已一致 | `committed=false`，不产生第二次写入 | M1/M2 |
+| C4 | "落地"的判定 | `put`：条目在且逐字节相同；`delete`：键不在 | 一致才 `true` | M9 |
 
-### D. 过渡期
+### D. 过渡期与异常
 
-| 场景 | 结果 |
-| --- | --- |
-| 清单缺失、有旧 `*.json` | 一次性导入并生成 `aliases`，之后清单是唯一权威 |
-| 老客户端只认旧文件 | `projectLegacyFiles()` 按清单投影影子文件（id = `slug-hash`，合法文件名） |
-| 影子文件被老客户端改 | 不读回；下一次投影覆盖，改动作废（过渡期已知代价） |
-| 数据组从 1 个后端删到 0 个 | 提交前校验拦下，否则 `dataLocalLayout: 'auto'` 会切到另一个空库 |
-| 登记表引用了被删的键 | `validate` 拒绝提交，要求同一次提交里先迁移引用 |
+| # | 场景 | 判定 / 落点 | 结果 | 测试 |
+| --- | --- | --- | --- | --- |
+| D1 | 清单缺失、有旧 `*.json` | 读旧文件 → 一次性导入清单 | 列表不变、`legacyId` 保留、**旧文件不删** | B1 |
+| D2 | 清单缺失、也没有旧文件 | `readManifest` 返回 `text=null` | 空列表，不凭空造清单文件 | M6「不存在的文件」 |
+| D3 | 清单半截写入 / 非法 JSON | `isUnusableManifest` | **不当成零后端**：本次退回旧文件读；下一次写会自愈成完整清单 | B5、M6 |
+| D4 | 清单里某条键与内容不符 | `parseManifest` | 隔离该条，其余照读 | M6 |
+| D5 | 删掉的旧文件被同步回来 | 清单是权威 | 无害：文件在但清单没这条 ⇒ 不成为后端，也不会"复活" | B3、dedup-fix「不会顶上来」 |
+| D6 | 老客户端只认旧文件 | `projectLegacyFiles()` 按清单重投影 | 影子文件沿用旧文件名（`legacyId`），老客户端可读 | M8 |
+| D7 | 老客户端改了影子文件 | 不读回 | 下次投影覆盖，改动作废（过渡期已知代价） | M8（投影确定性） |
+| D8 | 回退开关 `ZENFS_BACKEND_MANIFEST='legacy'` | 只切读写路径 | 回到「一后端一文件」，不删任何文件 | D8 |
+| D9 | 数据组从 1 个后端删到 0 个 | 需要 `validate` 拦（否则 `dataLocalLayout:'auto'` 切空库） | 配置组允许删到 0；数据组的校验**尚未接线** | 未覆盖（数据组接线时补） |
+| D10 | 登记表引用了被删的键 | 需要 `validate` 拦 | 同上，**尚未接线** | 未覆盖 |
+
+"未覆盖"的三种情况都写在这里而不是藏在代码里：B7 要等"清单直读远端"，D9/D10 属于数据组那一层还没接线。
 
 ## 6. 过渡期与回退
 
@@ -169,8 +197,8 @@ read ──►│ manifest (文本)   │
 | `src/backend-manifest.ts` | 清单序列化 / 容错解析、`ManifestFileSystem`（= ZenFS 的 `readFile`/`writeFile`）、`commitBackendOps`、`opsLanded`、`mergeLegacyDescriptors`、`projectLegacyFiles` |
 | `src/config-repo.ts` | 接线：`readAllBackendDescriptors()` 读清单（缺失时读旧文件并一次性导入）、`writeBackendDescriptor()` / `removeBackendDescriptor()` / `updateBackends()` 走清单提交、影子文件按清单重投影；`removeBackend()` 不再写墓碑 |
 | `src/__tests__/backend-key.test.ts` | K1–K7 共 20 条 |
-| `src/__tests__/backend-manifest.test.ts` | M1–M9 共 20 条 |
-| `src/__tests__/backend-manifest-repo.test.ts` | B1–B6 共 6 条（导入 / 幂等 / 删除 / 改内容 / 清单损坏 / 内容重复） |
+| `src/__tests__/backend-manifest.test.ts` | M1–M9 共 21 条 |
+| `src/__tests__/backend-manifest-repo.test.ts` | B1–B6 + D8 共 7 条（导入 / 幂等 / 删除 / 改内容 / 清单损坏 / 内容重复 / 回退开关） |
 
 已接线（配置组后端列表）。剩余：
 
