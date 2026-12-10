@@ -204,11 +204,13 @@ read ──►│ manifest (文本)   │
 | --- | --- |
 | `src/backend-key.ts` | 归一化、`computeBackendKey`、`parseBackendKey`、`verifyBackendKey`、`applyBackendOps`、`dedupeBackends`、`diffBackendKeys` |
 | `src/backend-manifest.ts` | 清单序列化 / 容错解析、`ManifestFileSystem`（= ZenFS 的 `readFile`/`writeFile`）、`commitBackendOps`、`opsLanded`、`mergeLegacyDescriptors`、`projectLegacyFiles` |
+| `src/backend-pool.ts` | 副本后端实例的共享池：身份键、引用计数 acquire/release、并发合并、失败可重试、诊断统计（见第 9 节） |
 | `src/config-repo.ts` | 接线：`readAllBackendDescriptors()` 读清单（缺失时读旧文件并一次性导入）、`writeBackendDescriptor()` / `removeBackendDescriptor()` / `updateBackends()` 走清单提交、影子文件按清单重投影；`removeBackend()` 不再写墓碑 |
 | `src/__tests__/backend-key.test.ts` | K1–K7 共 20 条 |
 | `src/__tests__/backend-manifest.test.ts` | M1–M9 共 21 条 |
 | `src/__tests__/backend-manifest-repo.test.ts` | B1–B6 + D8 共 7 条（导入 / 幂等 / 删除 / 改内容 / 清单损坏 / 内容重复 / 回退开关） |
 | `src/__tests__/backend-manifest-new-node.test.ts` | B7 共 1 条（新页面先加后端、再首次连同一个远端，远端列表不被覆盖） |
+| `src/__tests__/backend-pool.test.ts` | E1–E8 共 13 条（共享 / 隔离 / 引用计数 / 重建 / 并发 / 失败重试 / key 稳定 / 幂等释放） |
 
 已接线（配置组后端列表）：清单权威、连接时直读对账、提交后推送到各副本、清单移出文件同步。
 
@@ -216,5 +218,54 @@ read ──►│ manifest (文本)   │
 
 - 数据组元数据复用同一套（数据组自己的 `.meta/backends/` 与登记表，含 D9/D10 的校验）；
 - 旧文件清理（第 6 节第 3 步），等新版本铺开后再做。
+
+## 9. 副本后端实例共享（引用计数池）
+
+### 9.1 问题
+
+一个 `ConfigRepo` 绑定一个 appId；admin 每打开一个 app 的数据组就多一个 repo。这些 repo 读的是**同一条后端描述符**（同一个仓库、同一个 token、同一个 basePath），却各自 `createBackend()` 出一个实例：
+
+- 各自一份树索引 → 各自一次 `git/trees?recursive=1`（线上表现为同一 URL 被拉十次左右）；
+- 一个实例写入后，其它实例要等自己的 `head` 探测发现变化，再整体重拉；
+- 实例之间的索引不一致，会放大同步层的「远端新增」误判。
+
+共享的是**远端地址与凭据**，不共享的是**连接与索引**——这是冗余的根源。
+
+### 9.2 方案
+
+只改装配层，不动任何后端接口，也不按后端类型分支：
+
+- 身份 = `type` + `options`（剔除 `label` / `description` / `createdAt` / `updatedAt` / `lastUsedAt` / `enabled` 这些纯展示字段，其余语义字段一个不剔）的稳定序列化哈希，形如 `Gitee#<hash12>`；
+- `acquireSharedBackend()` 按身份取实例，引用计数 +1；`release()` 归零才真正 `dispose()`；
+- 并发 acquire 共用一个创建 Promise；创建失败不进池，下次重试；
+- 凭据在身份里 → 换 token 天然得到新实例，旧实例归零后释放；
+- 本地主库不参与：它的 `storeName` 由 appId 决定，本来就是不同键，且必须每 repo 独立。
+
+### 9.3 场景矩阵（E）
+
+| # | 场景 | 行为 | 测试 |
+| --- | --- | --- | --- |
+| E1 | 两个 repo 用同一条后端（id/label 不同） | 同一个实例，工厂只调用一次 | `backend-pool.test.ts` |
+| E2 | token / basePath / 其它语义参数不同 | 两个实例，互不影响 | 同上 |
+| E3 | 两个持有者，先释放一个 | 不 dispose，另一个仍可用 | 同上 |
+| E4 | 引用归零后再 acquire | 新建实例，不复用已销毁的 | 同上 |
+| E5 | 同时 acquire 同一后端 | 只有一个创建 Promise | 同上 |
+| E6 | 创建失败 | 不进池、不残留，下次 acquire 重试 | 同上 |
+| E7 | options 键顺序不同 / 带展示字段 | 同一个 key；key 不含明文凭据 | 同上 |
+| E8 | 重复 release | 只减一次引用 | 同上 |
+
+### 9.4 接线与生命周期
+
+| 位置 | 变化 |
+| --- | --- |
+| `ConfigRepo.setupSync()` | 副本实例改走池；归属冲突、创建超时都 `release()`（超时后迟到的实例也交还，不漏引用） |
+| `ConfigRepo.setupReplica()`（`addBackend` / `replaceBackend`） | 同上；换参数时先释放旧实例再建新的 |
+| `ConfigRepo.dispose()` / `removeBackend()` / `replaceBackend()` | 池化实例只 `release()`，不再直接 `dispose()`，避免拆掉别的 repo 在用的连接 |
+| 缓存包装 `wrapWithCache` | 仍按副本 id 各包一层：命中判定依赖后端返回的 revision（Git blob SHA / ETag），共享底层实例不会导致读到陈旧内容 |
+
+### 9.5 仍未覆盖
+
+- 数据组（`DataSyncGroup`）的自建实例暂未接入池：它们的远端根通常就是组自己的子树，收益小于配置组，且涉及 `runRemoteSetup` 的两阶段实例复用，留作后续。
+- 池只在页面生命周期内有效；刷新后重新按需建实例，这符合「打开哪个 app 才付哪个 app 的代价」。
 
 

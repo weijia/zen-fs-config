@@ -146,6 +146,7 @@ import {
   serializeAppDataGroupDescriptor,
   serializeBackendDescriptor,
 } from './canonical-json';
+import { acquireSharedBackend, type SharedBackendHandle } from './backend-pool';
 import type {
   TombstoneType,
   VersionMeta,
@@ -533,7 +534,10 @@ export class ConfigRepo implements IConfigRepo {
   private fullFS: SyncableFS;
   private serializer: PathAwareSerializer;
   private syncEngine: ZenFSSync;
-  private replicaBackends: Map<string, { instance: any; syncable: SyncableFS; pairId: string }>;
+  private replicaBackends: Map<
+    string,
+    { instance: any; syncable: SyncableFS; pairId: string; shared?: SharedBackendHandle }
+  >;
   private appDataGroups: Map<string, AppDataGroupImpl> = new Map();
   private onConflictCallback?: (conflict: ConflictInfo) => Promise<unknown | null>;
   private disposed = false;
@@ -2151,7 +2155,10 @@ export class ConfigRepo implements IConfigRepo {
     this.syncEngine.dispose();
 
     for (const [_id, replica] of this.replicaBackends) {
-      if (replica.instance?.dispose) {
+      // 池化实例只交还引用；引用归零时池负责 dispose，避免拆掉别的 repo 在用的连接。
+      if (replica.shared) {
+        await replica.shared.release();
+      } else if (replica.instance?.dispose) {
         await replica.instance.dispose();
       }
     }
@@ -2274,16 +2281,22 @@ export class ConfigRepo implements IConfigRepo {
     // 每个副本的远端身份读互不依赖，原来串行执行会让延迟相加；
     // connect() 已经探测过的那个后端（type+options 相同）直接复用描述符，
     // 省掉同一次连接里的第二次 group.json 读取。
-    const prepared = new Map<string, { instance: any }>();
+    const prepared = new Map<string, { instance: any; shared: SharedBackendHandle }>();
     await Promise.all(wanted.map(async (desc) => {
       log.log(`[ConfigRepo] Creating replica backend: id=${desc.id}, type=${desc.type}`);
-      let instance: any;
+      let handle: SharedBackendHandle | undefined;
       try {
-        instance = await withTimeout(
-          createBackend(desc),
-          REPLICA_SETUP_TIMEOUT_MS,
-          `副本 ${desc.id} 创建实例`,
-        );
+        // 共享池：admin 与各 app 的 repo 只要读的是同一条后端（type + 语义参数
+        // 相同），就复用同一个实例 —— 树索引、内容缓存、commit 探测都只有一份。
+        const pending = acquireSharedBackend({ type: desc.type, options: desc.options });
+        try {
+          handle = await withTimeout(pending, REPLICA_SETUP_TIMEOUT_MS, `副本 ${desc.id} 创建实例`);
+        } catch (err) {
+          // 超时后实例可能还会建出来：等它出来再交还引用，避免从池里漏一条。
+          void pending.then((late) => late.release()).catch(() => { /* 创建已失败 */ });
+          throw err;
+        }
+        const instance = handle.instance;
 
         // 同步边界：远端根属于另一个同步组时**不建同步对**（跨组永不同步）。
         const prefetched = prefetchedDescriptorFor(desc, prefetchedRemote);
@@ -2293,13 +2306,13 @@ export class ConfigRepo implements IConfigRepo {
           `副本 ${desc.id} 归属校验`,
         );
         if (owner === 'conflict') {
-          try { await instance.dispose?.(); } catch { /* best effort */ }
+          await handle.release();
           return;
         }
-        prepared.set(desc.id, { instance });
+        prepared.set(desc.id, { instance, shared: handle });
       } catch (err: any) {
         // 超时/失败后实例可能已经建出来，清掉，避免留一个悬挂的后端。
-        try { await instance?.dispose?.(); } catch { /* best effort */ }
+        try { await handle?.release(); } catch { /* best effort */ }
         log.error(`[ConfigRepo] Failed to create replica ${desc.id} (${desc.type}):`, err);
         this.backendStates.set(desc.id, {
           backendId: desc.id,
@@ -2390,7 +2403,12 @@ export class ConfigRepo implements IConfigRepo {
           '/',
         );
 
-        this.replicaBackends.set(desc.id, { instance: fsInstance, syncable, pairId: pair.pairId });
+        this.replicaBackends.set(desc.id, {
+          instance: fsInstance,
+          syncable,
+          pairId: pair.pairId,
+          shared: entry.shared,
+        });
         this.backendStates.set(desc.id, { backendId: desc.id, pairId: pair.pairId });
 
         // 这个副本真的连上了：把它的凭据回填到同端点的历史重复描述符，
@@ -3420,7 +3438,8 @@ export class ConfigRepo implements IConfigRepo {
     description?: string,
   ): Promise<string> {
     log.log(`[ConfigRepo] addBackend: creating ${id} (${type})...`);
-    const instance = await createBackend({ type, options });
+    const shared = await acquireSharedBackend({ type, options });
+    const instance = shared.instance;
 
     // 先和这个远端对齐清单：新页面第一次连上时本地还没有基线，直接写会让
     // 「只有一条、mtime 最新」的清单覆盖远端已有的后端列表。
@@ -3443,7 +3462,7 @@ export class ConfigRepo implements IConfigRepo {
         await this.cachedFS.unlink(this.backendFilePath(id));
         await this.unlinkVersionSidecar(this.cachedFS, this.backendFilePath(id));
       } catch { /* best effort */ }
-      try { await instance.dispose?.(); } catch { /* best effort */ }
+      try { await shared.release(); } catch { /* best effort */ }
       this.skippedBackends.delete(id);
       throw new Error(`无法接入后端 "${id}"：${reason}`);
     }
@@ -3482,7 +3501,7 @@ export class ConfigRepo implements IConfigRepo {
       '/',
     );
 
-    this.replicaBackends.set(id, { instance, syncable, pairId: pair.pairId });
+    this.replicaBackends.set(id, { instance, syncable, pairId: pair.pairId, shared });
     this.backendStates.set(id, { backendId: id, pairId: pair.pairId });
 
     // Register conflict handler
@@ -3541,8 +3560,10 @@ export class ConfigRepo implements IConfigRepo {
       // 4. Remove from replica map
       this.replicaBackends.delete(id);
 
-      // 5. Dispose backend instance
-      if (replica.instance?.dispose) {
+      // 5. 交还后端实例（池化实例只减引用，别的 repo 还在用就保留连接）
+      if (replica.shared) {
+        await replica.shared.release();
+      } else if (replica.instance?.dispose) {
         await replica.instance.dispose();
       }
     } else {
@@ -3606,7 +3627,11 @@ export class ConfigRepo implements IConfigRepo {
     if (oldReplica) {
       this.syncEngine.removePair(oldReplica.pairId);
       this.replicaBackends.delete(id);
-      try { await oldReplica.instance?.dispose?.(); } catch { /* best effort */ }
+      if (oldReplica.shared) {
+        try { await oldReplica.shared.release(); } catch { /* best effort */ }
+      } else {
+        try { await oldReplica.instance?.dispose?.(); } catch { /* best effort */ }
+      }
     }
 
     try {

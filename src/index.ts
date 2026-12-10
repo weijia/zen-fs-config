@@ -119,6 +119,14 @@ export {
 } from './backend-key';
 export type { BackendKey, BackendKeyInput, BackendOp, DedupeResult } from './backend-key';
 export {
+  acquireSharedBackend,
+  backendPoolKey,
+  backendPoolStats,
+  poolOptionsOf,
+  resetBackendPool,
+} from './backend-pool';
+export type { PoolDescriptor, SharedBackendHandle } from './backend-pool';
+export {
   MANIFEST_PATH,
   MANIFEST_VERSION,
   ManifestConflictError,
