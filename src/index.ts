@@ -142,6 +142,21 @@ export type {
   RevisionedTextStore,
   ShadowFile,
 } from './backend-manifest';
+export {
+  fsTextStore,
+  giteeTextStore,
+  remoteStorageTextStore,
+  storeIsAtomic,
+  tagFsStore,
+  tagGiteeStore,
+  tagRemoteStorageStore,
+} from './backend-manifest-remote';
+export type {
+  GiteeContentsApi,
+  RemoteStorageStoreOptions,
+  TextFileSystem,
+  TypedRevisionedTextStore,
+} from './backend-manifest-remote';
 export type { BackendFactory, BackendInstance, BackendMetadata, BackendParamDef } from './backend-registry';
 
 // inode 发号防护：给 IndexedDB（或任何基于 StoreFS 的 store）补上官方 `allocId` 钩子，

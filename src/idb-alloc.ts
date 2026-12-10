@@ -167,7 +167,10 @@ export function withAllocId(base: any): any {
       const zenfs: any = await import('@zenfs/core')
       const fs = new zenfs.StoreFS(store)
       if (!options?.disableAsyncCache) {
-        await store.transaction().preload()
+        // 与 `@zenfs/dom` 的 IndexedDB.create 同一个预热方式：逐 key get 一遍，
+        // 把内容灌进 store 的缓存。`transaction()` 上没有 `preload()` 方法。
+        const tx = store.transaction()
+        for (const id of await tx.keys()) await tx.get(id)
       }
       return fs
     },
