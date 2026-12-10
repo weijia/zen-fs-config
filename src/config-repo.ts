@@ -133,6 +133,7 @@ import {
   isTombstoneRetentionElapsed,
   isDirectoryTombstone,
   normalizeTombstonePath,
+  parseTombstoneFile,
   purgeTombstonedTree,
   serializeTombstone,
   writeFileOverwrite,
@@ -933,6 +934,12 @@ export class ConfigRepo implements IConfigRepo {
    */
   private async writeTombstoneFor(path: string, type?: TombstoneType): Promise<void> {
     const normalizedPath = normalizeTombstonePath(path);
+    const tombstonePath = tombstonePathFor(normalizedPath, TOMBSTONES_DIR);
+    // 幂等：同一条目标已经有「仍在保留期内」的同型墓碑、且目标确实不在本地，
+    // 就不重写。重写只会刷新 `.meta/tombstones/*` 的 mtime，让同步引擎当成
+    // 一次 `changed file` → 仓库里多一次无信息量的 Create 提交。重复删同一批
+    // 早已不存在的旧路径（每次页面加载一次的遗留清理）正是这类写的来源。
+    if (await this.hasActiveTombstone(normalizedPath, tombstonePath, type)) return;
     const tombstone: TombstoneMeta = {
       path: normalizedPath,
       deletedAt: Date.now(),
@@ -941,9 +948,37 @@ export class ConfigRepo implements IConfigRepo {
       ...(type ? { type } : {}),
     };
     const tombstoneBytes = new TextEncoder().encode(serializeTombstone(tombstone));
-    const tombstonePath = tombstonePathFor(normalizedPath, TOMBSTONES_DIR);
     await this.ensureDir(tombstonePath);
     await writeFileOverwrite(this.cachedFS, tombstonePath, tombstoneBytes);
+  }
+
+  /**
+   * 目标路径是否已有一条「有效、且还没到期」的墓碑。
+   *
+   * 「有效」按 `isTombstoneRetentionElapsed` 判断（`deletedAt` 非法的老墓碑不算，
+   * 那种情况必须重写成新时间）。目标又出现在本地时也返回 false：这时旧
+   * `deletedAt` 已经不能作为「这次删除」的基准，必须覆盖。
+   */
+  private async hasActiveTombstone(
+    normalizedPath: string,
+    tombstonePath: string,
+    type?: TombstoneType,
+  ): Promise<boolean> {
+    let existing: TombstoneMeta | undefined;
+    try {
+      const raw: any = await this.cachedFS.readFile(tombstonePath);
+      const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw as Uint8Array);
+      const parsed = parseTombstoneFile(text, normalizedPath);
+      existing = parsed.tombstones.find(
+        (t) => normalizeTombstonePath(t.path) === normalizedPath,
+      );
+    } catch {
+      return false; // 没有墓碑 / 读不到 → 按「需要写」处理
+    }
+    if (!existing) return false;
+    if ((existing.type ?? null) !== (type ?? null)) return false;
+    if (isTombstoneRetentionElapsed(existing)) return false;
+    return !(await this.pathExistsOnBackend(this.cachedFS, normalizedPath));
   }
 
   /**

@@ -211,6 +211,7 @@ read ──►│ manifest (文本)   │
 | `src/__tests__/backend-manifest-repo.test.ts` | B1–B6 + D8 共 7 条（导入 / 幂等 / 删除 / 改内容 / 清单损坏 / 内容重复 / 回退开关） |
 | `src/__tests__/backend-manifest-new-node.test.ts` | B7 共 1 条（新页面先加后端、再首次连同一个远端，远端列表不被覆盖） |
 | `src/__tests__/backend-pool.test.ts` | E1–E8 共 13 条（共享 / 隔离 / 引用计数 / 重建 / 并发 / 失败重试 / key 稳定 / 幂等释放） |
+| `src/__tests__/tombstone-legacy-deletedAt.test.ts` | L1–L5 共 5 条（旧墓碑不到期 / 读取补时间 / GC 不回收 / 重复删幂等 / 重建后刷新，见第 10 节） |
 
 已接线（配置组后端列表）：清单权威、连接时直读对账、提交后推送到各副本、清单移出文件同步。
 
@@ -267,5 +268,51 @@ read ──►│ manifest (文本)   │
 
 - 数据组（`DataSyncGroup`）的自建实例暂未接入池：它们的远端根通常就是组自己的子树，收益小于配置组，且涉及 `runRemoteSetup` 的两阶段实例复用，留作后续。
 - 池只在页面生命周期内有效；刷新后重新按需建实例，这符合「打开哪个 app 才付哪个 app 的代价」。
+
+## 10. 墓碑年龄未知（`deletedAt: 0`）导致的提交抖动
+
+### 10.1 现场
+
+`weijia432/configs-store` 里 `/.meta/tombstones/++config__backends__Gitee-replica++json.json` 每 8–15 分钟一对 `Create` / `Delete`，内容恒为：
+
+```json
+{ "path": "/.config/backends/Gitee-replica.json", "deletedAt": 0,
+  "deletedBy": "local-idb", "confirmedBy": ["local-idb", "..."], "type": "directory" }
+```
+
+`Create` 提交里的 `mtime` 一直是同一个值（首次重建时刻），说明推上去的是**同一份旧副本**，不是新写的墓碑。同一模式还出现在 `golf` / `dir-struct-gen` 的 `backends/*.json`、`golf/default.json` 上。
+
+### 10.2 为什么停不下来
+
+| 环节 | 代码 | 旧行为 | 后果 |
+| --- | --- | --- | --- |
+| 保留期判断 | `isTombstoneRetentionElapsed` | `deletedAt` 非法 → **视为已到期** | 旧墓碑永远「可回收」，防线失效 |
+| GC | `gcTombstones`（`flush()` 内） | 到期 + 各副本确认不存在 → 从本地与全部副本 `unlink` | 一对 `Delete` 提交 |
+| 删除传播 | 同步引擎 | 墓碑文件自身被删时没有墓碑保护，远端缺失 = 「本地新增」 | 还持有该副本的实例把它原样推回，一对 `Create` 提交 |
+| 覆盖面 | `gcTombstones` | 只清「本实例 primary + 本实例配置的副本」 | 其它 appId 实例 / 标签页 / 设备本地库清不到 |
+
+四个环扣在一起就是无限循环：删得掉远端，删不掉别人的本地库；而那份本地副本又永远「可删」，于是每轮都重来一遍。
+
+### 10.3 规则（L）
+
+| # | 场景 | 行为 | 测试 |
+| --- | --- | --- | --- |
+| L1 | `deletedAt` 为 0 / 负数 / 缺失 | 保留期判断返回「未到期」，GC 不回收 | `tombstone-legacy-deletedAt.test.ts` |
+| L2 | 读到旧墓碑 | 规范化成真实时间：墓碑文件 `mtime`，取不到用当前时间 | 同上 |
+| L3 | 旧墓碑 + 目标早已不存在 + 连跑三轮 GC | 墓碑始终保留（旧实现第二轮就删） | 同上 |
+| L4 | 对同一条已不存在的路径重复 `deleteFile` | 已有有效墓碑 → 不重写，不产生提交 | 同上 |
+| L5 | 目标路径又出现后再删 | 刷新 `deletedAt`（旧时间不能当这次删除的基准） | 同上 |
+
+### 10.4 落点
+
+| 文件 | 变化 |
+| --- | --- |
+| `src/group-meta.ts` | `isTombstoneRetentionElapsed`：非法 `deletedAt` 改为**不算到期**（原「视为已到期」正是抖动根源）；`readTombstonesFromFs` 读取时补齐非法 `deletedAt`；新增 `readTombstoneWriteTime`（`stat` 是可选能力，取不到退回当前时间） |
+| `src/config-repo.ts` | `writeTombstoneFor` 幂等：同目标已有保留期内的同型墓碑、且目标不在本地 → 直接返回；新增 `hasActiveTombstone` |
+
+### 10.5 未做
+
+- 「墓碑文件自身删除的传播」仍是结构性问题（删墓碑没有墓碑）。当前靠 7 天保留期覆盖「一周内会回来的滞后端」；超期设备仍需人工清理。彻底方案是给 `.meta/tombstones/**` 单独一条权威通道（排除出文件同步 + 显式推送），尚未实施。
+- 线上已有的 `deletedAt: 0` 墓碑不会自动重写；读取侧规范化即可让它们停止抖动。若要把仓库弄干净，可以手工删掉那几条（目标路径都已废弃）。
 
 

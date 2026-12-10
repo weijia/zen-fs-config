@@ -88,11 +88,19 @@ export function tombstoneRetentionMs(tombstonePath: string): number {
 
 /**
  * 墓碑是否已经老到可以被 GC。
- * `deletedAt` 缺失或非法（旧格式）视为已到期，避免墓碑永远滞留。
+ *
+ * `deletedAt` 缺失或非法（旧格式写出的 `0`）**不算到期**。早期实现把它当成
+ * 「已过期」，结果是：这种墓碑每一轮 GC 都会被删掉，而其它本地库里仍留着
+ * 这份副本的实例下一轮又会把它当「本地新增」推回后端，形成
+ * 「建墓碑 → 删墓碑 → 再建」的无限提交抖动（Gitee 上表现为同一条路径
+ * 每 8–15 分钟一对 Create/Delete）。年龄未知时的正确默认是「先留着」。
+ *
+ * 读取侧会把非法 `deletedAt` 规范化成真实时间（见 `readTombstonesFromFs`），
+ * 所以正常的墓碑不会因为这条兜底永远滞留。
  */
 export function isTombstoneRetentionElapsed(tombstone: TombstoneMeta, now = Date.now()): boolean {
   const deletedAt = Number(tombstone.deletedAt);
-  if (!Number.isFinite(deletedAt)) return true;
+  if (!Number.isFinite(deletedAt) || deletedAt <= 0) return false;
   return now - deletedAt >= tombstoneRetentionMs(tombstone.path);
 }
 
@@ -344,6 +352,21 @@ async function readFileBytes(fs: any, path: string): Promise<Uint8Array> {
   const buffer = new Uint8Array(size);
   await fs.read(path, buffer, 0, size);
   return buffer;
+}
+
+/**
+ * 墓碑文件的写入时刻（用于修补缺失/非法的 `deletedAt`）。
+ *
+ * 后端实例的 `stat` 是可选能力（`MetaFS` 契约里没有），拿不到就退回当前时间：
+ * 宁可把墓碑的年龄算新一点，也不能让它在下一轮 GC 里被当成「早就过期」删掉。
+ */
+async function readTombstoneWriteTime(fs: MetaFS, path: string): Promise<number> {
+  try {
+    const stat: any = await (fs as any).stat?.(path);
+    const mtimeMs = Number(stat?.mtimeMs ?? 0);
+    if (Number.isFinite(mtimeMs) && mtimeMs > 0) return Math.floor(mtimeMs);
+  } catch { /* 读不到就退回当前时间 */ }
+  return Date.now();
 }
 
 async function writeJson(fs: MetaFS, path: string, value: unknown): Promise<void> {
@@ -627,6 +650,20 @@ export async function readTombstonesFromFs(
           ? tombstones.map((t) => `"${t.path}" treated as deleted`).join(', ')
           : 'skipped';
         warn(`[Tombstones] corrupt tombstone ${filePath}: ${problems.join('; ')} → ${action}`);
+      }
+      // 年龄未知（旧格式写出的 `deletedAt: 0`）的墓碑必须补一个真实时间：
+      // 保留期判断拿 0 去比会把它们判成「早就过期」，GC 一删，其它本地库里
+      // 还留着这份副本的实例又会在下一轮把它推回来 —— 无限 Create/Delete 抖动。
+      // 用文件自身 mtime 当「写入时刻」兜底，读不到才用当前时间。
+      if (tombstones.some((t) => !(Number(t.deletedAt) > 0))) {
+        const writtenAt = await readTombstoneWriteTime(fs, filePath);
+        for (const tombstone of tombstones) {
+          if (Number(tombstone.deletedAt) > 0) continue;
+          tombstone.deletedAt = writtenAt;
+          log.log(
+            `[Tombstones] ${filePath}: deletedAt missing/invalid — using file time ${writtenAt}`,
+          );
+        }
       }
       for (const tombstone of tombstones) mergeTombstone(byPath, tombstone);
     }
