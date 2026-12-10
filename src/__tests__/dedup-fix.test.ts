@@ -535,8 +535,8 @@ describe('dedup during createConfigRepo — duplicates are filtered, never delet
   });
 });
 
-describe('removeBackend — tombstone-based deletion', () => {
-  it('creates a tombstone file when removing a backend (not plain unlink)', async () => {
+describe('removeBackend — manifest-based deletion', () => {
+  it('删除后端只删清单条目与残留文件，不再写墓碑', async () => {
     const appId = 'test-remove-tombstone';
     const sharedStoreKey = `shared-${appId}-${Date.now()}`;
 
@@ -559,11 +559,19 @@ describe('removeBackend — tombstone-based deletion', () => {
     // Remove it
     await repo.removeBackend('rs-1');
 
-    // Check that a tombstone file was created in /.meta/tombstones/
-    const deletedDir = '/.meta/tombstones';
-    const entries = await repo.rootFS.promises.readdir(deletedDir);
-    const tombstoneFiles = entries.filter((f: string) => f.includes('rs-1'));
-    expect(tombstoneFiles.length).toBeGreaterThan(0);
+    // 清单里没有这条 → 后端列表为空
+    expect(await repo.readAllBackendDescriptors()).toEqual([]);
+
+    // 墓碑不再参与：删的是清单条目，文件只是残留。
+    // （墓碑要传播「删除」这个事实，而清单缺席已经表达了同一件事，
+    //   还会误伤别的设备用自己 id 保存的同一份配置。）
+    const tombstoneDir = '/.meta/tombstones';
+    let tombstoneFiles: string[] = [];
+    try {
+      const entries = await repo.rootFS.promises.readdir(tombstoneDir);
+      tombstoneFiles = entries.filter((f: string) => f.includes('rs-1'));
+    } catch { /* 目录不存在也算没有墓碑 */ }
+    expect(tombstoneFiles).toEqual([]);
 
     await repo.dispose();
   });
@@ -629,25 +637,25 @@ describe('removeBackend — tombstone-based deletion', () => {
       options: { storeKey: sharedStoreKey },
     });
 
-    // Flush — post-sync readAllBackendDescriptors reports rs-1 as the single
-    // effective backend, but deliberately leaves rs-2 on disk.
+    // Flush — the manifest keeps rs-1 (earlier createdAt / smaller legacy id)
+    // and refuses to materialise rs-2 as a second backend.
     await repo.flush();
 
-    // Verify: both descriptor files still exist, only one is effective
+    // Verify: only ONE descriptor file exists, and only one effective backend
     const remoteStore = sharedMockStores.get(sharedStoreKey)!;
     expect(remoteStore.has('/.meta/backends/rs-1.json')).toBe(true);
-    expect(remoteStore.has('/.meta/backends/rs-2.json')).toBe(true);
+    expect(remoteStore.has('/.meta/backends/rs-2.json')).toBe(false);
     expect((await repo.readAllBackendDescriptors()).length).toBe(1);
 
-    // Now remove rs-1 via removeBackend (uses deleteFile → tombstone)
+    // Now remove rs-1 via removeBackend (manifest entry deleted, no tombstone)
     await repo.removeBackend('rs-1');
 
-    // Flush — tombstone should propagate to remote
+    // Flush — remote cleanup lands
     await repo.flush();
 
     await repo.dispose();
 
-    // Reconnect — rs-2 survives and becomes the effective backend
+    // Reconnect — the backend is gone, and the duplicate id did NOT take over
     const repo2 = await createConfigRepo(appId, {
       folderPath: idbStore,
       nodeId: 'node-2',
@@ -656,15 +664,11 @@ describe('removeBackend — tombstone-based deletion', () => {
     await new Promise(r => setTimeout(r, 100));
     await repo2.flush();
 
-    // rs-1 should NOT exist on remote (tombstone propagated)
     expect(remoteStore.has('/.meta/backends/rs-1.json')).toBe(false);
+    expect(remoteStore.has('/.meta/backends/rs-2.json')).toBe(false);
 
-    // rs-2 was only filtered out at read time, never deleted
-    expect(remoteStore.has('/.meta/backends/rs-2.json')).toBe(true);
-
-    const backends = await repo2.readAllBackendDescriptors();
-    expect(backends.length).toBe(1);
-    expect(backends[0].id).toBe('rs-2');
+    // 同一份配置 = 同一个后端：删掉就是删掉了，不会由另一个旧 id 顶上来。
+    expect(await repo2.readAllBackendDescriptors()).toEqual([]);
 
     await repo2.dispose();
   });

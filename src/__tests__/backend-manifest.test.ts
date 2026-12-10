@@ -301,10 +301,30 @@ describe('M8 影子投影', () => {
 
   it('投影确定：两次结果指纹相同', () => {
     expect(shadowFingerprint(projectLegacyFiles(manifest))).toBe(shadowFingerprint(projectLegacyFiles(manifest)));
+  });
+
+  it('有旧 id 时影子文件沿用旧文件名（过渡期不制造新文件）', () => {
     expect(projectLegacyFiles(manifest).map((f) => f.path)).toEqual([
-      `.meta/backends/${legacyIdOf(manifest.backends[0].key)}.json`,
-      `.meta/backends/${legacyIdOf(manifest.backends[1].key)}.json`,
+      '.meta/backends/x.json',
+      '.meta/backends/y.json',
     ]);
+  });
+
+  it('没有旧 id 时回落到键派生的 id', () => {
+    const bare = {
+      version: 2,
+      revision: 1,
+      backends: [
+        {
+          key: mergeLegacyDescriptors(emptyManifest(), [
+            { id: 'z', type: 'Gitee', options: { owner: 'a', repo: 'b', branch: 'master' } },
+          ]).manifest.backends[0].key,
+          type: 'Gitee',
+          options: { owner: 'a', repo: 'b', branch: 'master' },
+        },
+      ],
+    };
+    expect(projectLegacyFiles(bare)[0].id).toBe(legacyIdOf(bare.backends[0].key));
   });
 });
 

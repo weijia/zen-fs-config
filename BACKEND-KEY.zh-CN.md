@@ -143,8 +143,14 @@ read ──►│ manifest (文本)   │
 ## 6. 过渡期与回退
 
 - 清单文件：`.meta/backends.manifest.json`（`version: 2`）。
-- 影子文件：`.meta/backends/{slug}-{hash12}.json`，字段与旧格式一致，老客户端可读。
-- 回退开关（接线时提供）：`globalThis.ZENFS_BACKEND_MANIFEST = 'off'` 时退回「一后端一文件」的旧路径。当前尚未接线，开关也不例外。
+- 影子文件：`.meta/backends/{legacyId}.json`（沿用旧文件名，不制造新文件），字段与旧格式一致，老客户端可读。过渡期**清单与影子文件都写**，但只有清单决定身份。
+- 回退开关：`globalThis.ZENFS_BACKEND_MANIFEST = 'legacy'` 退回「一后端一文件」。它只切换读写路径，不删任何文件，随时可以来回切。
+- 删除顺序（**不能反**）：
+  1. 写清单并读回校验；
+  2. 读路径切到清单（本版已做）；
+  3. 才清旧文件 —— 普通 `unlink`，**不写墓碑**（删除的事实由「清单里没有这条」表达，墓碑反而会去别的设备上误删同一份配置的另一个 id）。
+
+  第 3 步等新版本发出去、各端都读清单之后再做；先删后切的设备会真的看不到后端。
 
 ## 7. 已知风险与未决
 
@@ -153,6 +159,7 @@ read ──►│ manifest (文本)   │
 3. **`revision` 单调性**只保证单写者链内成立；两台设备同时提交时，后写者拿到的是「对方 +1」的值，不是「自己之前 +1」，所以不能用 `revision` 当因果时钟。
 4. **`createdAt` 是唯一的时间依据**：没有它就无法在两份「同内容」的旧文件里确定保留哪一条。清单里缺 `createdAt` 时按「最老」处理，可能保留一条凭据已失效的描述符（现有 `backfillDuplicateBackendCredentials` 就是为这个兜底的）。
 5. **没有原子条件写**：`readFile`/`writeFile` 之上不存在 CAS，并发窗口里的写入可能被覆盖；靠「写后读回校验 + 重读重放」把丢失变成可观测的冲突，而不是静默吞掉。要彻底消除只能给后端加条件写接口——这是被明确否掉的方向。
+6. **清单本身仍走文件同步（过渡形态）**：清单在 `.meta/` 下，和其它文件一样由 `zen-fs-sync` 同步。也就是说「写后读回校验」看的是本地副本，跨设备并发写最终仍由同步层的 last-write-wins 裁决，可能丢一条。要真正单写者，下一步是**清单直读远端**：对已注册的后端直接 `readFile`/`writeFile` 那份清单，读回校验才落在远端上；触点仍是 `readFile`/`writeFile`，不需要给任何后端补接口。
 
 ## 8. 实现落点
 
@@ -160,7 +167,15 @@ read ──►│ manifest (文本)   │
 | --- | --- |
 | `src/backend-key.ts` | 归一化、`computeBackendKey`、`parseBackendKey`、`verifyBackendKey`、`applyBackendOps`、`dedupeBackends`、`diffBackendKeys` |
 | `src/backend-manifest.ts` | 清单序列化 / 容错解析、`ManifestFileSystem`（= ZenFS 的 `readFile`/`writeFile`）、`commitBackendOps`、`opsLanded`、`mergeLegacyDescriptors`、`projectLegacyFiles` |
+| `src/config-repo.ts` | 接线：`readAllBackendDescriptors()` 读清单（缺失时读旧文件并一次性导入）、`writeBackendDescriptor()` / `removeBackendDescriptor()` / `updateBackends()` 走清单提交、影子文件按清单重投影；`removeBackend()` 不再写墓碑 |
 | `src/__tests__/backend-key.test.ts` | K1–K7 共 20 条 |
-| `src/__tests__/backend-manifest.test.ts` | M1–M9 共 19 条 |
+| `src/__tests__/backend-manifest.test.ts` | M1–M9 共 20 条 |
+| `src/__tests__/backend-manifest-repo.test.ts` | B1–B6 共 6 条（导入 / 幂等 / 删除 / 改内容 / 清单损坏 / 内容重复） |
 
-后续（尚未接线）：`config-repo.ts` 的 `readAllBackendDescriptors()` / `writeBackendDescriptor()` / `updateBackends()` 改走清单；数据组元数据复用同一套。触点只有 `readFile` / `writeFile`，不需要给任何后端补新方法。
+已接线（配置组后端列表）。剩余：
+
+- 数据组元数据复用同一套（数据组自己的 `.meta/backends/` 与登记表）；
+- 清单直读远端（第 7 节第 6 条），否则并发写仍受同步层裁决；
+- 旧文件清理（第 6 节第 3 步），等新版本铺开后再做。
+
+

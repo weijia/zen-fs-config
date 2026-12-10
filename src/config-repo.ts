@@ -68,6 +68,14 @@ import {
   type IdentityResolutionResult,
 } from './group-identity';
 import { versionPathFor, incrementVersion, writeVersion, readVersion, sha256 } from './version';
+import { computeBackendKey, type BackendKey, type BackendOp } from './backend-key';
+import {
+  commitBackendOps,
+  readManifest,
+  legacyIdOf,
+  type ManifestEntry,
+  type ManifestSnapshot,
+} from './backend-manifest';
 
 /** 把归属校验结果翻译成一句含两侧身份的可展示文案。 */
 function describeConflict(result: {
@@ -172,6 +180,12 @@ const BACKENDS_FILE = `${META_DIR}/backends.json`; // Legacy single-file format 
  * 配置组与数据组共用同一位置，不再区分。
  */
 const BACKENDS_DIR = META_BACKENDS_DIR;
+/**
+ * 后端清单（权威列表）：`/.meta/backends.manifest.json`。
+ *
+ * 清单模块的默认路径是相对形式，这里钉成绝对路径传给 ZenFS。
+ */
+const BACKEND_MANIFEST_FILE = `${META_DIR}/backends.manifest.json`;
 /**
  * 历史位置 `/.config/backends/`。**不再读取**：里面的文件按普通内容对待，
  * 只在删除后端时尽力清理残留。
@@ -2678,6 +2692,168 @@ export class ConfigRepo implements IConfigRepo {
   }
 
   // -----------------------------------------------------------------------
+  // Internal — Backend Manifest (authoritative backend list)
+  // -----------------------------------------------------------------------
+
+  /**
+   * 后端列表的权威来源是否是清单（`.meta/backends.manifest.json`）。
+   *
+   * 回退开关：`globalThis.ZENFS_BACKEND_MANIFEST = 'legacy'` 时回到「一后端一文件」。
+   * 它只切换**读写路径**，不删除任何文件，随时可以来回切。
+   */
+  private get backendManifestEnabled(): boolean {
+    const mode = (globalThis as Record<string, unknown>).ZENFS_BACKEND_MANIFEST;
+    return mode !== 'legacy';
+  }
+
+  private readBackendManifest(): Promise<ManifestSnapshot> {
+    return readManifest(this.cachedFS, BACKEND_MANIFEST_FILE);
+  }
+
+  /** 清单条目的引用 id：优先沿用旧 id，没有才由键派生。 */
+  private entryId(entry: ManifestEntry): string {
+    return entry.legacyId ?? legacyIdOf(entry.key);
+  }
+
+  private entryToDescriptor(entry: ManifestEntry): BackendDescriptor {
+    const desc: BackendDescriptor = {
+      id: this.entryId(entry),
+      type: entry.type,
+      options: entry.options,
+    };
+    if (entry.description !== undefined) desc.description = entry.description;
+    return desc;
+  }
+
+  private descriptorToEntry(desc: BackendDescriptor, createdAt?: number): ManifestEntry {
+    const entry: ManifestEntry = {
+      key: computeBackendKey({ type: desc.type, options: desc.options }),
+      legacyId: desc.id,
+      type: desc.type,
+      options: desc.options,
+    };
+    if (desc.description !== undefined) entry.description = desc.description;
+    const inherited = createdAt ?? (desc as { createdAt?: number }).createdAt;
+    if (inherited !== undefined) entry.createdAt = inherited;
+    return entry;
+  }
+
+  /**
+   * 同一个键的两条条目谁留下。
+   *
+   * 键相同 ⇒ 远端身份相同 ⇒ 它们描述的是同一个后端，只是旧 id 不一样。
+   * 保留「先创建的」（`createdAt` 更早），缺失 `createdAt` 时按旧 id 字典序，
+   * 与 `dedupeBackends()` 的规则一致 —— 两台设备必须算出同一个赢家。
+   */
+  private pickManifestWinner(a: ManifestEntry, b: ManifestEntry): ManifestEntry {
+    const ca = a.createdAt ?? Number.POSITIVE_INFINITY;
+    const cb = b.createdAt ?? Number.POSITIVE_INFINITY;
+    if (ca !== cb) return ca < cb ? a : b;
+    const ia = a.legacyId ?? a.key;
+    const ib = b.legacyId ?? b.key;
+    return ia <= ib ? a : b;
+  }
+
+  /**
+   * 提交一批幂等操作到清单。
+   *
+   * 两件事在写之前做完：
+   *  - **去重**：同一个键（= 同一个远端身份）只留一条，按 `pickManifestWinner`
+   *    决定留哪个旧 id，保证两台设备算出同一个结果，不会互相改写；
+   *  - **继承**：已有条目的 `createdAt` / `legacyId` 不让一次重写冲掉。
+   *
+   * 返回「键 → 最终留下的旧 id」，调用方据此判断自己那条是不是被并掉了。
+   */
+  private async commitManifestOps(
+    ops: BackendOp<ManifestEntry>[],
+    options: { maxRetries?: number } = {},
+  ): Promise<Map<BackendKey, string>> {
+    const kept = new Map<BackendKey, string>();
+    if (ops.length === 0) return kept;
+
+    const snapshot = await this.readBackendManifest();
+    const existing = new Map<BackendKey, ManifestEntry>(
+      snapshot.manifest.backends.map((entry) => [entry.key, entry] as const),
+    );
+
+    const puts = new Map<BackendKey, ManifestEntry>();
+    const deletes: BackendOp<ManifestEntry>[] = [];
+    for (const op of ops) {
+      if (op.op === 'delete') {
+        deletes.push(op);
+        continue;
+      }
+      let entry: ManifestEntry = { ...op.entry };
+      const previous = existing.get(op.key) ?? puts.get(op.key);
+      if (previous) {
+        const createdAt = entry.createdAt ?? previous.createdAt;
+        if (createdAt !== undefined) entry.createdAt = createdAt;
+        if (entry.legacyId === undefined && previous.legacyId !== undefined) entry.legacyId = previous.legacyId;
+        // 同一身份、不同旧 id：这是重复描述符，不是一次更新 —— 只留确定的那个。
+        const previousId = previous.legacyId;
+        if (previousId !== undefined && entry.legacyId !== undefined && previousId !== entry.legacyId) {
+          entry = this.pickManifestWinner(previous, entry);
+        }
+      }
+      puts.set(op.key, entry);
+    }
+
+    const merged: BackendOp<ManifestEntry>[] = [
+      ...[...puts].map(([key, entry]): BackendOp<ManifestEntry> => ({ op: 'put', key, entry })),
+      ...deletes,
+    ];
+
+    await this.ensureDir(BACKEND_MANIFEST_FILE);
+    const result = await commitBackendOps(this.cachedFS, merged, {
+      path: BACKEND_MANIFEST_FILE,
+      maxRetries: options.maxRetries ?? 3,
+      onConflict: (attempt) => {
+        log.warn(`[ConfigRepo] backend manifest commit was overwritten, retrying (attempt ${attempt})`);
+      },
+    });
+    if (result.committed) {
+      log.log(
+        `[ConfigRepo] backend manifest committed: revision=${result.manifest.revision} `
+        + `backends=${result.manifest.backends.length} ops=${merged.length}`,
+      );
+    }
+    for (const key of puts.keys()) {
+      const landed = result.manifest.backends.find((entry) => entry.key === key);
+      if (landed) kept.set(key, this.entryId(landed));
+    }
+    return kept;
+  }
+
+  /** 清单文本存在但读不成语义（半截写入 / 手改坏了）—— 这种不能当成「零后端」。 */
+  private isUnusableManifest(snapshot: ManifestSnapshot): boolean {
+    if (snapshot.text === null) return false;
+    return snapshot.problems.some(
+      (p) => p.reason.startsWith('invalid json') || p.reason === 'manifest is not an object',
+    );
+  }
+
+  /**
+   * 一次性过渡：把已有的 `.meta/backends/*.json` 导入清单。
+   *
+   * 失败只记日志 —— 读路径不能因为「清单暂时写不进去」就瘫痪（只读镜像、
+   * 权限不足、远端抖动都可能）；下一次读会重试。
+   */
+  private async importLegacyDescriptors(descriptors: BackendDescriptor[]): Promise<void> {
+    if (descriptors.length === 0) return;
+    try {
+      const ops: BackendOp<ManifestEntry>[] = descriptors.map((desc) => ({
+        op: 'put' as const,
+        key: computeBackendKey({ type: desc.type, options: desc.options }),
+        entry: this.descriptorToEntry(desc),
+      }));
+      await this.commitManifestOps(ops);
+      log.log(`[ConfigRepo] imported ${descriptors.length} legacy descriptor(s) into ${BACKEND_MANIFEST_FILE}`);
+    } catch (err) {
+      log.warn('[ConfigRepo] importing legacy descriptors into the manifest failed (retried on next read):', err);
+    }
+  }
+
+  // -----------------------------------------------------------------------
   // Internal — Individual Backend Descriptor Files
   // -----------------------------------------------------------------------
 
@@ -2746,8 +2922,46 @@ export class ConfigRepo implements IConfigRepo {
   }
 
   /**
-   * Read all backend descriptors from `.meta/backends/*.json` — the single
-   * authoritative location for both config-sync and data-sync groups.
+   * 后端列表（权威）。清单在就读清单；清单缺失时读旧文件并**顺手导入**清单。
+   */
+  async readAllBackendDescriptors(): Promise<BackendDescriptor[]> {
+    if (this.backendManifestEnabled) {
+      try {
+        const snapshot = await this.readBackendManifest();
+        if (this.isUnusableManifest(snapshot)) {
+          // 半截写入 / 手改坏了：不能当成「一个后端都没有」，也不能拿旧文件
+          // 去覆盖它（那可能正是另一台设备写到一半的版本）。退回旧文件只读。
+          log.error(
+            `[ConfigRepo] ${BACKEND_MANIFEST_FILE} is unreadable (${snapshot.problems.map((p) => p.reason).join('; ')}); `
+            + 'falling back to legacy descriptor files for this read',
+          );
+          return this.readLegacyBackendDescriptors();
+        }
+        if (snapshot.text !== null) {
+          for (const problem of snapshot.problems) {
+            log.warn(
+              `[ConfigRepo] backend manifest: ${problem.reason}`
+              + `${problem.key ? ` (${problem.key})` : ''}`,
+            );
+          }
+          const result = snapshot.manifest.backends.map((entry) => this.entryToDescriptor(entry));
+          this.backendDescriptorCache = [...result];
+          return result;
+        }
+        const legacy = await this.readLegacyBackendDescriptors();
+        await this.importLegacyDescriptors(legacy);
+        return legacy;
+      } catch (err) {
+        log.warn('[ConfigRepo] reading the backend manifest failed, using legacy descriptor files:', err);
+        return this.readLegacyBackendDescriptors();
+      }
+    }
+    return this.readLegacyBackendDescriptors();
+  }
+
+  /**
+   * Read all backend descriptors from `.meta/backends/*.json` — the pre-manifest
+   * location, still used as the import source and as the `legacy` fallback.
    *
    * `/.config/backends/` is intentionally **not** read: leftovers there are
    * plain content and never take part in backend enumeration.
@@ -2756,7 +2970,7 @@ export class ConfigRepo implements IConfigRepo {
    * only the first one (sorted by id) is kept and the rest are removed
    * (including their version sidecar files).
    */
-  async readAllBackendDescriptors(): Promise<BackendDescriptor[]> {
+  private async readLegacyBackendDescriptors(): Promise<BackendDescriptor[]> {
     const fresh = await this.readBackendDescriptorsFrom(BACKENDS_DIR);
 
     const items = [...fresh.items];
@@ -2861,13 +3075,44 @@ export class ConfigRepo implements IConfigRepo {
   }
 
   /**
-   * Write a single backend descriptor to `.meta/backends/{id}.json`.
+   * Write a single backend descriptor.
    *
-   * Uses the canonical serializer and is only written when the bytes actually
-   * differ (no needless sync churn). `/.config/backends/` is never written.
+   * 权威是清单：先提交清单（内容相同则一次写都不发），再刷新旧版影子文件
+   * `.meta/backends/{id}.json` 供老客户端和同步链路过渡期使用。
    */
   async writeBackendDescriptor(desc: BackendDescriptor): Promise<void> {
     assertValidBackendId(desc.id);
+    if (this.backendManifestEnabled) {
+      const key = computeBackendKey({ type: desc.type, options: desc.options });
+      const kept = await this.commitManifestOps([
+        { op: 'put', key, entry: this.descriptorToEntry(desc) },
+      ]);
+      const winner = kept.get(key);
+      if (winner !== undefined && winner !== desc.id) {
+        // 同内容不同 id：清单里已经有一条，旧 id 只是别名。不为它再落一个影子文件，
+        // 否则「重复描述符」会一轮轮被自己重新造出来。
+        log.log(
+          `[ConfigRepo] backend "${desc.id}" duplicates "${winner}" (same remote); `
+          + 'keeping the existing manifest entry',
+        );
+        return;
+      }
+    }
+    await this.writeShadowDescriptorFile(desc);
+
+    // Keep the synchronous unified-handle cache in sync.
+    const existing = this.backendDescriptorCache.findIndex((b) => b.id === desc.id);
+    if (existing >= 0) this.backendDescriptorCache[existing] = { ...desc };
+    else this.backendDescriptorCache.push({ ...desc });
+  }
+
+  /**
+   * 旧版影子文件 `.meta/backends/{id}.json`（+ `.version` 侧车）。
+   *
+   * 只写字节真的变了的时候。它不再决定身份，删掉/被同步回来都不影响列表 ——
+   * 这是「先写清单、再清旧文件」能安全执行的前提。
+   */
+  private async writeShadowDescriptorFile(desc: BackendDescriptor): Promise<void> {
     const author = `${this.appId}/${this.nodeId}`;
     const text = serializeBackendDescriptor(desc);
     const bytes = new TextEncoder().encode(text);
@@ -2878,17 +3123,24 @@ export class ConfigRepo implements IConfigRepo {
       const version = await incrementVersion(this.fullFS, path, bytes, author);
       await this.writeVersionSidecar(path, version);
     }
-    // Keep the synchronous unified-handle cache in sync.
-    const existing = this.backendDescriptorCache.findIndex((b) => b.id === desc.id);
-    if (existing >= 0) this.backendDescriptorCache[existing] = { ...desc };
-    else this.backendDescriptorCache.push({ ...desc });
   }
 
   /**
-   * Remove a single backend descriptor: always `.meta/backends/{id}.json`, plus
-   * a best-effort cleanup of the legacy `/.config/backends/{id}.json` residue.
+   * Remove a single backend descriptor: the manifest entry is authoritative,
+   * the descriptor files (`.meta/backends/` + legacy `/.config/backends/`) are
+   * cleaned up as residue. 不写墓碑 —— 清单里没有这条，文件回来也不会被读。
    */
   async removeBackendDescriptor(id: string): Promise<void> {
+    if (this.backendManifestEnabled) {
+      const snapshot = await this.readBackendManifest();
+      if (!this.isUnusableManifest(snapshot) && snapshot.text !== null) {
+        const entry = snapshot.manifest.backends.find((item) => this.entryId(item) === id);
+        if (entry) {
+          // 权威层没删掉就不能对外宣称删掉了 —— 让调用方看到失败。
+          await this.commitManifestOps([{ op: 'delete', key: entry.key }]);
+        }
+      }
+    }
     for (const path of [this.backendFilePath(id), this.legacyBackendFilePath(id)]) {
       try { await this.cachedFS.unlink(path); } catch { /* already gone */ }
       await this.unlinkVersionSidecar(this.cachedFS, path);
@@ -2927,7 +3179,14 @@ export class ConfigRepo implements IConfigRepo {
     // Ensure backends directory exists
     await this.ensureDir(`${BACKENDS_DIR}/.keep`);
 
-    // Write each backend as an individual file
+    if (this.backendManifestEnabled) {
+      await this.reconcileManifest(replicas);
+      return;
+    }
+
+    // ---------------------------------------------------------------------
+    // 回退路径（globalThis.ZENFS_BACKEND_MANIFEST = 'legacy'）：一后端一文件
+    // ---------------------------------------------------------------------
     for (const desc of replicas) {
       await this.writeBackendDescriptor(desc);
     }
@@ -2936,7 +3195,7 @@ export class ConfigRepo implements IConfigRepo {
     // Use deleteFile (tombstone) to prevent sync from re-introducing
     // the deleted descriptor from a remote that still has it.
     const keepIds = new Set(replicas.map(b => b.id));
-    const current = await this.readAllBackendDescriptors();
+    const current = await this.readLegacyBackendDescriptors();
     for (const desc of current) {
       if (!keepIds.has(desc.id)) {
         const descPath = this.backendFilePath(desc.id);
@@ -2946,6 +3205,52 @@ export class ConfigRepo implements IConfigRepo {
           await this.removeBackendDescriptor(desc.id);
         }
       }
+    }
+  }
+
+  /**
+   * 把「期望的后端列表」收敛成一次清单提交 + 一轮影子文件重投影。
+   *
+   * 提交是差集，不是全量覆盖：目标里有的 put、当前有而目标没有的 delete，
+   * 两者合成**一次**写（幂等：已一致时 `changed=false`，一个字节都不发）。
+   * 删影子文件用普通 unlink 而非墓碑：清单是权威，被同步回来的孤儿文件没人读。
+   */
+  private async reconcileManifest(replicas: BackendDescriptor[]): Promise<void> {
+    const snapshot = await this.readBackendManifest();
+    const usable = !this.isUnusableManifest(snapshot) && snapshot.text !== null;
+    const current: BackendDescriptor[] = usable
+      ? snapshot.manifest.backends.map((entry) => this.entryToDescriptor(entry))
+      : await this.readLegacyBackendDescriptors();
+
+    const target = new Map<BackendKey, ManifestEntry>();
+    for (const desc of replicas) {
+      target.set(
+        computeBackendKey({ type: desc.type, options: desc.options }),
+        this.descriptorToEntry(desc),
+      );
+    }
+
+    const ops: BackendOp<ManifestEntry>[] = [];
+    for (const [key, entry] of target) ops.push({ op: 'put', key, entry });
+    for (const desc of current) {
+      const key = computeBackendKey({ type: desc.type, options: desc.options });
+      if (!target.has(key)) ops.push({ op: 'delete', key });
+    }
+
+    await this.commitManifestOps(ops);
+
+    // 影子文件按目标列表重投影
+    const keepIds = new Set(replicas.map((b) => b.id));
+    for (const desc of replicas) {
+      await this.writeShadowDescriptorFile(desc);
+    }
+    for (const desc of current) {
+      if (keepIds.has(desc.id)) continue;
+      for (const path of [this.backendFilePath(desc.id), this.legacyBackendFilePath(desc.id)]) {
+        try { await this.cachedFS.unlink(path); } catch { /* already gone */ }
+        await this.unlinkVersionSidecar(this.cachedFS, path);
+      }
+      this.backendDescriptorCache = this.backendDescriptorCache.filter((b) => b.id !== desc.id);
     }
   }
 
@@ -3091,17 +3396,12 @@ export class ConfigRepo implements IConfigRepo {
           await replica.instance.unlink(descPath);
         } catch { /* not on remote */ }
         await this.unlinkVersionSidecar(replica.instance, descPath);
-
-        // 2. Create a tombstone + delete the local file.
-        //    The tombstone ensures that if another backend syncs to the same
-        //    remote, the deleted file won't be re-introduced.
-        try {
-          await this.deleteFile(descPath);
-        } catch {
-          // deleteFile might fail in edge cases — fall back to plain unlink
-          await this.removeBackendDescriptor(id);
-        }
       }
+
+      // 2. 清单是权威：删掉那条条目，文件只是残留。不写墓碑 —— 墓碑要传播
+      //    「删除」这个事实，而清单里没有这条已经表达了同一个事实，且不会
+      //    误伤别的设备用自己 id 保存的同一份配置。
+      await this.removeBackendDescriptor(id);
 
       // 3. Stop watching and remove sync pair
       this.syncEngine.removePair(replica.pairId);
@@ -3119,28 +3419,16 @@ export class ConfigRepo implements IConfigRepo {
       //   - The backend failed to initialize (e.g. auth error during setupSync)
       //   - A reconnect created a new ConfigRepo that didn't register this backend
       //   - The backend was disabled (enabled === false) and skipped during setupSync
-      // We still need to write a tombstone and clean up the descriptor so the
-      // deletion propagates to other replicas via sync.
+      // 清单条目 + 本地残留一起清掉即可，不需要墓碑。
       log.log(`[ConfigRepo] removeBackend: "${id}" not in replicaBackends, cleaning up descriptor only`);
-      for (const descPath of descPaths) {
-        try {
-          await this.deleteFile(descPath);
-        } catch {
-          await this.removeBackendDescriptor(id);
-        }
-      }
+      await this.removeBackendDescriptor(id);
     }
 
-    // 6. Trigger sync on remaining pairs to propagate the tombstone.
-    //    The tombstone must reach all remaining backends so they don't
-    //    re-introduce the deleted descriptor from their snapshots.
-    //    schedulePostDeleteSync() (called by deleteFile above) handles this,
-    //    but we also trigger it here to ensure it runs even if deleteFile's
-    //    timer hasn't fired yet.
+    // 6. Trigger sync on remaining pairs so the remote cleanup lands.
     this.backendStates.delete(id);
     this.schedulePostDeleteSync();
 
-    log.log(`[ConfigRepo] removeBackend: ${id} removed (tombstone written, remote cleaned)`);
+    log.log(`[ConfigRepo] removeBackend: ${id} removed (manifest entry deleted, remote files cleaned)`);
   }
 
   /**

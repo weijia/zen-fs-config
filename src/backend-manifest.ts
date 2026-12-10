@@ -65,6 +65,14 @@ function isMissing(err: unknown): boolean {
 
 export interface ManifestEntry {
   key: BackendKey;
+  /**
+   * 旧版文件名 id（`gitee`、`Gitee-replica`、`remote-1`…）。
+   *
+   * 身份是 `key`（内容指纹），这里只保留旧 id 供**引用**用：组描述符里的
+   * `accountBackendId`、UI 路由、影子文件名都还按旧 id 走。没有它，一次迁移
+   * 会把所有引用一起打断，而引用是可以继续用的别名，不值得为此改一圈调用方。
+   */
+  legacyId?: string;
   type: string;
   options: Record<string, unknown>;
   accountBackendId?: string;
@@ -97,6 +105,7 @@ export function emptyManifest(): BackendManifest {
 
 const ENTRY_ORDER = [
   'key',
+  'legacyId',
   'type',
   'options',
   'accountBackendId',
@@ -152,6 +161,13 @@ export function serializeManifest(manifest: BackendManifest): string {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 旧 id 会变成 `.meta/backends/{id}.json` 的单段文件名。 */
+function isSafeLegacyId(id: string): boolean {
+  if (id.length === 0 || id.length > 200) return false;
+  if (id.includes('/') || id.includes('\\') || id.includes('\0')) return false;
+  return id !== '.' && id !== '..';
 }
 
 /**
@@ -213,6 +229,10 @@ export function parseManifest(text: string): ParsedManifest {
       const value = item[field];
       if (typeof value === 'string') entry[field] = value;
     }
+    // 旧 id 只作引用/文件名用，必须是单段安全文件名；不合法就丢弃，
+    // 由调用方回落到 legacyIdOf(key) 派生的 id。
+    const legacyId = item['legacyId'];
+    if (typeof legacyId === 'string' && isSafeLegacyId(legacyId)) entry.legacyId = legacyId;
     if (typeof item['createdAt'] === 'number') entry.createdAt = item['createdAt'];
 
     const existing = byKey.get(derivedKey);
@@ -413,6 +433,7 @@ export function mergeLegacyDescriptors(
 
     const entry: ManifestEntry = {
       key,
+      legacyId: desc.id,
       type: desc.type,
       options: (desc.options ?? {}) as Record<string, unknown>,
     };
@@ -451,7 +472,7 @@ export interface ShadowFile {
  */
 export function projectLegacyFiles(manifest: BackendManifest, dir = '.meta/backends'): ShadowFile[] {
   return manifest.backends.map((entry) => {
-    const id = legacyIdOf(entry.key);
+    const id = entry.legacyId ?? legacyIdOf(entry.key);
     const descriptor: LegacyDescriptor = {
       id,
       type: entry.type,
