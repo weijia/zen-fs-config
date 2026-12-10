@@ -71,27 +71,33 @@ delete k, put k   →  { k }
 ## 4. 单写者提交协议
 
 ```
-        ┌─────────────┐
-read ──►│ manifest    │ token
-        └─────────────┘
+        ┌──────────────────┐
+read ──►│ manifest (文本)   │
+        └──────────────────┘
                │  applyBackendOps(本地 ops)
                ▼
         changed? ──否──► 直接返回 committed=false（不写）
                │是
                ▼
-   write(text, token) ──409/412──► 重读（仅重放本次 ops）──► 再试，最多 5 次
-               │成功
+       writeFile(整份清单)  ← 只用 ZenFS 已有的写能力
+               │
                ▼
-   revision+1，返回新 token
+       读回并逐条核对自己的 ops（opsLanded）
+               │没落地 ──► 重读 → 只重放本次 ops → 再写，最多 5 次
+               │全落地
+               ▼
+        committed=true
 ```
 
 三条硬约束：
 
-1. **令牌不透明**：`RevisionedTextStore` 只透传 `token`。Gitee 的 blob `sha`、RemoteStorage 的 `ETag`、本地库的内容哈希，都由后端自己在内部比较，上层不解析。
-2. **只在成功那次 +1**：冲突重试不会让 `revision` 连跳。
-3. **重试耗尽必须报错**：绝不退化成「不带条件直接覆盖」。覆盖等于伪造一次别人的写入。
+1. **不新增接口、不认识后端**：只需要 `readFile` / `writeFile`。不引入 `getRevision` / `putWithRevision`，不读 Gitee 的 blob `sha`、不解析 RemoteStorage 的 `ETag`，也不写 `if (type === 'Gitee')`。任何能读写文件的后端都能承载清单。
+2. **只在成功那次 +1**：同一批 ops 重放不会让 `revision` 连跳；内容没变连写请求都不发。
+3. **写后校验 + 重试耗尽必须报错**：宁可报冲突，也不假装写入成功。
 
 `validate` 钩子在写之前跑整份清单校验（键唯一、引用完整、零后端策略），抛错即中止、不写远端。
+
+**这个协议放弃的东西（必须说清）**：`readFile`/`writeFile` 之上没有原子的「比较并交换」。两个人同时写时，后写的会覆盖先写的；能发现是因为写完读回对不上，然后重读重放。窗口存在期间的一次写入仍可能丢失（丢失方会看到 `ManifestConflictError`）。要彻底消除，只能靠后端提供的条件写——那正是当初被否掉的「新增接口」，所以不在这里偷偷加回来。
 
 ## 5. 场景矩阵
 
@@ -109,18 +115,19 @@ read ──►│ manifest    │ token
 
 | 场景 | 结果 |
 | --- | --- |
-| A 加 X、B 加 Y | 后写者 409 → 重读 → 两条都在，`revision` 只 +1 |
+| A 加 X、B 加 Y | 后写者读回校验失败 → 重读重放 → 两条都在，`revision` 只 +1 |
 | A 删 X、B 改 X | 真冲突：改 = 删旧建新，键不同，两条各自成立（旧键被删、新键存在） |
 | A 改字段 p、B 改字段 q（同键） | **不允许发生**：配置不可变，「改」不存在，只能删旧建新 |
 | A 删 X、B 删 X | 后写者 `changed=false`，不写，`revision` 不变 |
 | 同键不同内容（脏数据） | 解析阶段 `key mismatch` 隔离，不猜哪条对 |
+| 双方持续互相覆盖 | `maxRetries` 耗尽 → 抛 `ManifestConflictError`，远端保留对手那份完整清单，不是半截 |
 
-### C. 条件写
+### C. 写后校验
 
 | 场景 | 结果 |
 | --- | --- |
-| 第一次 409、第二次成功 | 写入一次，`attempts=1`，`revision` 只 +1 |
-| 连续 3 次 409 | 按 `maxRetries` 耗尽 → 抛 `ManifestConflictError`，远端无半截数据 |
+| 第一次写入被覆盖、第二次成功 | 写入两次，`attempts=1`，`revision` 只 +1 |
+| 连续被覆盖 | 按 `maxRetries` 耗尽 → 抛错，远端无半截数据 |
 | 响应丢失后重发 | 内容已一致 → `committed=false`，不产生第二次写入 |
 
 ### D. 过渡期
@@ -145,14 +152,15 @@ read ──►│ manifest    │ token
 2. **数据面未动**：本期只把**元数据**从文件同步里拿出来。数据文件仍走 `zen-fs-sync` 的逐文件比对、`mtimeMs + size` 判等。
 3. **`revision` 单调性**只保证单写者链内成立；两台设备同时提交时，后写者拿到的是「对方 +1」的值，不是「自己之前 +1」，所以不能用 `revision` 当因果时钟。
 4. **`createdAt` 是唯一的时间依据**：没有它就无法在两份「同内容」的旧文件里确定保留哪一条。清单里缺 `createdAt` 时按「最老」处理，可能保留一条凭据已失效的描述符（现有 `backfillDuplicateBackendCredentials` 就是为这个兜底的）。
+5. **没有原子条件写**：`readFile`/`writeFile` 之上不存在 CAS，并发窗口里的写入可能被覆盖；靠「写后读回校验 + 重读重放」把丢失变成可观测的冲突，而不是静默吞掉。要彻底消除只能给后端加条件写接口——这是被明确否掉的方向。
 
 ## 8. 实现落点
 
 | 文件 | 职责 |
 | --- | --- |
 | `src/backend-key.ts` | 归一化、`computeBackendKey`、`parseBackendKey`、`verifyBackendKey`、`applyBackendOps`、`dedupeBackends`、`diffBackendKeys` |
-| `src/backend-manifest.ts` | 清单序列化 / 容错解析、`RevisionedTextStore`、`commitBackendOps`、`mergeLegacyDescriptors`、`projectLegacyFiles` |
+| `src/backend-manifest.ts` | 清单序列化 / 容错解析、`ManifestFileSystem`（= ZenFS 的 `readFile`/`writeFile`）、`commitBackendOps`、`opsLanded`、`mergeLegacyDescriptors`、`projectLegacyFiles` |
 | `src/__tests__/backend-key.test.ts` | K1–K7 共 20 条 |
-| `src/__tests__/backend-manifest.test.ts` | M1–M8 共 15 条 |
+| `src/__tests__/backend-manifest.test.ts` | M1–M9 共 19 条 |
 
-后续（尚未接线）：`config-repo.ts` 的 `readAllBackendDescriptors()` / `writeBackendDescriptor()` / `updateBackends()` 改走清单；`backendToSyncableFS` 侧补 `getRevision` / `putWithRevision` 实现；数据组元数据复用同一套。
+后续（尚未接线）：`config-repo.ts` 的 `readAllBackendDescriptors()` / `writeBackendDescriptor()` / `updateBackends()` 改走清单；数据组元数据复用同一套。触点只有 `readFile` / `writeFile`，不需要给任何后端补新方法。

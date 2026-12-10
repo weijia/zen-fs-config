@@ -1,15 +1,19 @@
 /**
  * 后端清单：单写者提交 + 幂等（BACKEND-KEY.zh-CN.md）。
  *
+ * 清单只依赖 ZenFS 的 `readFile` / `writeFile`，不认识任何后端类型、没有
+ * token / ETag / sha 之类的专用能力。并发安全靠「写后读回校验 + 重读重放」。
+ *
  * 锁住的不变量：
  * - M1 首次提交 revision=1，且同样的操作产生逐字节相同的文本；
  * - M2 同内容重放 → committed=false，不写、revision 不变；
- * - M3 令牌过期 → 重读后只重放自己的 ops，别人的条目保留，revision 只在成功那次 +1；
- * - M4 冲突重试耗尽 → 抛错，绝不退化成无条件覆盖；
+ * - M3 写入被覆盖 → 读回校验发现 → 重读重放 → 两条都在，revision 只 +1；
+ * - M4 一直被覆盖 → 抛错，不假装成功；
  * - M5 删除幂等；
  * - M6 解析容错：坏 JSON / 键与内容不符 / 同键重复 都不会丢整份清单；
  * - M7 旧描述符合并：内容相同、旧 id 不同 → 收敛成一条，并给出别名；
- * - M8 影子投影：id 可作文件名，投影结果确定。
+ * - M8 影子投影：id 可作文件名，投影结果确定；
+ * - M9 写后校验的判定本身（opsLanded）。
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import {
@@ -17,7 +21,7 @@ import {
   REMOTESTORAGE_BACKEND_METADATA,
   registerBackend,
 } from '../backend-registry';
-import { computeBackendKey, fnv1a64 } from '../backend-key';
+import { computeBackendKey } from '../backend-key';
 import {
   MANIFEST_PATH,
   ManifestConflictError,
@@ -25,13 +29,14 @@ import {
   emptyManifest,
   legacyIdOf,
   mergeLegacyDescriptors,
+  opsLanded,
   parseManifest,
   projectLegacyFiles,
   readManifest,
   serializeManifest,
   shadowFingerprint,
   type ManifestEntry,
-  type RevisionedTextStore,
+  type ManifestFileSystem,
 } from '../backend-manifest';
 
 beforeAll(() => {
@@ -42,41 +47,38 @@ beforeAll(() => {
   registerBackend('RemoteStorage', stub as never, REMOTESTORAGE_BACKEND_METADATA);
 });
 
-class FakeStore implements RevisionedTextStore {
+const dec = new TextDecoder();
+
+/**
+ * 内存文件系统 —— 只有 ZenFS 的两个方法。
+ *
+ * `overwriteAfterWrite` 用来模拟「我写完之后，另一台设备基于更旧的快照又写了一遍」，
+ * 这正是没有条件写时唯一危险的窗口。
+ */
+class FakeFS implements ManifestFileSystem {
   files = new Map<string, string>();
   writes = 0;
-  /** 接下来 N 次写入直接冲突（模拟别人抢先写）。 */
-  forcedConflicts = 0;
+  overwriteAfterWrite: string[] = [];
 
-  private tokenOf(text: string): string {
-    return `sha:${fnv1a64(text).slice(0, 12)}`;
-  }
-
-  async read(path: string): Promise<{ text: string; token: string } | null> {
+  async readFile(path: string): Promise<Uint8Array> {
     const text = this.files.get(path);
-    if (text === undefined) return null;
-    return { text, token: this.tokenOf(text) };
+    if (text === undefined) {
+      const err: any = new Error(`ENOENT: ${path}`);
+      err.code = 'ENOENT';
+      throw err;
+    }
+    return new TextEncoder().encode(text);
   }
 
-  async write(path: string, text: string, token: string | null): Promise<{ token: string }> {
-    if (this.forcedConflicts > 0) {
-      this.forcedConflicts -= 1;
-      throw new ManifestConflictError();
-    }
-    const current = this.files.get(path);
-    if (token === null) {
-      if (current !== undefined) throw new ManifestConflictError();
-    } else if (current === undefined || this.tokenOf(current) !== token) {
-      throw new ManifestConflictError();
-    }
+  async writeFile(path: string, data: Uint8Array): Promise<void> {
     this.writes += 1;
-    this.files.set(path, text);
-    return { token: this.tokenOf(text) };
+    this.files.set(path, dec.decode(data));
+    const injected = this.overwriteAfterWrite.shift();
+    if (injected !== undefined) this.files.set(path, injected);
   }
 
-  /** 模拟另一台设备的写入（不带条件，直接改）。 */
-  externalWrite(text: string): void {
-    this.files.set(MANIFEST_PATH, text);
+  text(): string | undefined {
+    return this.files.get(MANIFEST_PATH);
   }
 }
 
@@ -92,94 +94,123 @@ const giteeEntry = (repo = 'configs'): ManifestEntry => {
 
 describe('M1/M2 首次提交与重放', () => {
   it('首次提交 revision=1，两次独立提交产生相同文本', async () => {
-    const a = new FakeStore();
-    const b = new FakeStore();
-    const ops = [{ op: 'put' as const, key: giteeEntry().key, entry: giteeEntry() }];
+    const a = new FakeFS();
+    const b = new FakeFS();
+    const entry = giteeEntry();
+    const ops = [{ op: 'put' as const, key: entry.key, entry }];
     const ra = await commitBackendOps(a, ops, { now: () => 1 });
     const rb = await commitBackendOps(b, ops, { now: () => 1 });
     expect(ra.committed).toBe(true);
     expect(ra.manifest.revision).toBe(1);
-    expect(a.files.get(MANIFEST_PATH)).toBe(b.files.get(MANIFEST_PATH));
+    expect(a.text()).toBe(b.text());
     expect(rb.committed).toBe(true);
   });
 
   it('同内容重放：committed=false、不再写、revision 不变', async () => {
-    const store = new FakeStore();
+    const fs = new FakeFS();
     const entry = giteeEntry();
     const ops = [{ op: 'put' as const, key: entry.key, entry }];
-    const first = await commitBackendOps(store, ops, { now: () => 1 });
-    const firstText = store.files.get(MANIFEST_PATH);
-    const writesAfterFirst = store.writes;
-    const second = await commitBackendOps(store, ops, { now: () => 999 });
+    const first = await commitBackendOps(fs, ops, { now: () => 1 });
+    const firstText = fs.text();
+    const writesAfterFirst = fs.writes;
+    const second = await commitBackendOps(fs, ops, { now: () => 999 });
     expect(first.committed).toBe(true);
     expect(second.committed).toBe(false);
     expect(second.manifest.revision).toBe(first.manifest.revision);
-    expect(store.writes).toBe(writesAfterFirst);
-    expect(store.files.get(MANIFEST_PATH)).toBe(firstText);
+    expect(fs.writes).toBe(writesAfterFirst);
+    expect(fs.text()).toBe(firstText);
   });
 });
 
-describe('M3 令牌过期 → 重读重放', () => {
+describe('M3 写入被覆盖 → 读回校验后重放', () => {
   it('别人的条目保留，revision 只 +1', async () => {
-    const store = new FakeStore();
+    const fs = new FakeFS();
     const mine = giteeEntry('mine');
-    await commitBackendOps(store, [{ op: 'put', key: mine.key, entry: mine }], { now: () => 1 });
-
-    // 另一台设备抢先写入自己的后端
     const theirs = giteeEntry('theirs');
-    const store2 = new FakeStore();
-    store2.files = store.files;
-    const theirCommit = await commitBackendOps(store2, [{ op: 'put', key: theirs.key, entry: theirs }], { now: () => 2 });
 
-    // 我们用已经过期的快照提交：先按旧令牌写 → 冲突 → 重读合并
-    const stale = await readManifest(store, MANIFEST_PATH);
-    expect(stale.manifest.revision).toBe(theirCommit.manifest.revision);
+    await commitBackendOps(fs, [{ op: 'put', key: mine.key, entry: mine }], { now: () => 1 });
 
-    const result = await commitBackendOps(store, [{ op: 'put', key: mine.key, entry: { ...mine, description: '改描述' } }], {
-      now: () => 3,
-    });
+    // 我写完这一版之后，另一台设备基于「只有它自己」的快照又写了一遍。
+    fs.overwriteAfterWrite.push(
+      serializeManifest({ version: 2, revision: 1, updatedAt: 2, backends: [theirs] }),
+    );
+
+    const result = await commitBackendOps(
+      fs,
+      [{ op: 'put', key: mine.key, entry: { ...mine, description: '改描述' } }],
+      { now: () => 3 },
+    );
+
     expect(result.committed).toBe(true);
-    expect(result.manifest.revision).toBe(theirCommit.manifest.revision + 1);
-    const keys = result.manifest.backends.map((b) => b.key).sort();
-    expect(keys).toEqual([theirs.key, mine.key].sort());
+    expect(result.attempts).toBe(1);
+    expect(result.manifest.revision).toBe(2);
+    expect(result.manifest.backends.map((e) => e.key).sort()).toEqual([mine.key, theirs.key].sort());
+    expect(result.manifest.backends.find((e) => e.key === mine.key)!.description).toBe('改描述');
   });
 
-  it('重试成功前不产生半写法：只写一次', async () => {
-    const store = new FakeStore();
-    store.forcedConflicts = 2;
-    const entry = giteeEntry();
-    const result = await commitBackendOps(store, [{ op: 'put', key: entry.key, entry }], { now: () => 1 });
-    expect(result.attempts).toBe(2);
-    expect(result.committed).toBe(true);
-    expect(store.writes).toBe(1);
-    expect(result.manifest.revision).toBe(1);
+  it('重放后落盘内容与返回的清单一致', async () => {
+    const fs = new FakeFS();
+    const mine = giteeEntry('mine');
+    const theirs = giteeEntry('theirs');
+    await commitBackendOps(fs, [{ op: 'put', key: mine.key, entry: mine }], { now: () => 1 });
+    fs.overwriteAfterWrite.push(
+      serializeManifest({ version: 2, revision: 1, updatedAt: 2, backends: [theirs] }),
+    );
+    const result = await commitBackendOps(fs, [{ op: 'put', key: mine.key, entry: mine }], { now: () => 3 });
+    expect(fs.text()).toBe(serializeManifest(result.manifest));
   });
 });
 
-describe('M4 重试耗尽', () => {
-  it('抛错且不留半截数据', async () => {
-    const store = new FakeStore();
-    store.forcedConflicts = 10;
-    const entry = giteeEntry();
+describe('M4 一直被覆盖', () => {
+  it('重试耗尽抛错，不假装成功', async () => {
+    const fs = new FakeFS();
+    const mine = giteeEntry('mine');
+    const theirs = giteeEntry('theirs');
+    const theirText = serializeManifest({ version: 2, revision: 1, updatedAt: 2, backends: [theirs] });
+    fs.overwriteAfterWrite = [theirText, theirText, theirText, theirText, theirText, theirText, theirText];
+
     await expect(
-      commitBackendOps(store, [{ op: 'put', key: entry.key, entry }], { maxRetries: 2 }),
+      commitBackendOps(fs, [{ op: 'put', key: mine.key, entry: mine }], { maxRetries: 2, now: () => 3 }),
     ).rejects.toBeInstanceOf(ManifestConflictError);
-    expect(store.files.get(MANIFEST_PATH)).toBeUndefined();
-    expect(store.writes).toBe(0);
+    // 远端停在被覆盖后的状态，而不是我的半截写入
+    expect(fs.text()).toBe(theirText);
   });
 });
 
 describe('M5 删除幂等', () => {
   it('删两次：第一次提交，第二次无操作', async () => {
-    const store = new FakeStore();
+    const fs = new FakeFS();
     const entry = giteeEntry();
-    await commitBackendOps(store, [{ op: 'put', key: entry.key, entry }]);
-    const del = await commitBackendOps(store, [{ op: 'delete', key: entry.key }]);
-    const again = await commitBackendOps(store, [{ op: 'delete', key: entry.key }]);
+    await commitBackendOps(fs, [{ op: 'put', key: entry.key, entry }]);
+    const del = await commitBackendOps(fs, [{ op: 'delete', key: entry.key }]);
+    const again = await commitBackendOps(fs, [{ op: 'delete', key: entry.key }]);
     expect(del.committed).toBe(true);
     expect(del.manifest.backends).toEqual([]);
     expect(again.committed).toBe(false);
     expect(again.manifest.revision).toBe(del.manifest.revision);
+  });
+});
+
+describe('M9 写后校验的判定', () => {
+  const entry = giteeEntry();
+
+  it('put 已落地 → true；内容不同 → false', () => {
+    const manifest = { version: 2, revision: 1, backends: [entry] };
+    expect(opsLanded(manifest, [{ op: 'put', key: entry.key, entry }])).toBe(true);
+    expect(
+      opsLanded(manifest, [{ op: 'put', key: entry.key, entry: { ...entry, description: '别的' } }]),
+    ).toBe(false);
+  });
+
+  it('put 丢失 → false', () => {
+    expect(opsLanded(emptyManifest(), [{ op: 'put', key: entry.key, entry }])).toBe(false);
+  });
+
+  it('delete 已生效 → true；还在 → false', () => {
+    expect(opsLanded(emptyManifest(), [{ op: 'delete', key: entry.key }])).toBe(true);
+    expect(
+      opsLanded({ version: 2, revision: 1, backends: [entry] }, [{ op: 'delete', key: entry.key }]),
+    ).toBe(false);
   });
 });
 
@@ -219,6 +250,12 @@ describe('M6 解析容错', () => {
     const parsed = parseManifest(JSON.stringify(doc));
     expect(parsed.manifest.backends).toHaveLength(1);
     expect(parsed.manifest.backends[0].description).toBe('早');
+  });
+
+  it('readManifest 对不存在的文件返回空清单', async () => {
+    const snapshot = await readManifest(new FakeFS());
+    expect(snapshot.text).toBeNull();
+    expect(snapshot.manifest.backends).toEqual([]);
   });
 });
 
@@ -273,16 +310,16 @@ describe('M8 影子投影', () => {
 
 describe('提交前校验钩子', () => {
   it('validate 抛错 → 不写远端', async () => {
-    const store = new FakeStore();
+    const fs = new FakeFS();
     const entry = giteeEntry();
     await expect(
-      commitBackendOps(store, [{ op: 'put', key: entry.key, entry }], {
+      commitBackendOps(fs, [{ op: 'put', key: entry.key, entry }], {
         validate: () => {
           throw new Error('零后端不允许');
         },
       }),
     ).rejects.toThrow('零后端不允许');
-    expect(store.writes).toBe(0);
+    expect(fs.writes).toBe(0);
   });
 });
 

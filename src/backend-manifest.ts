@@ -2,7 +2,7 @@
  * zen-fs-config — Backend Manifest（单写者提交 + 幂等）
  *
  * 后端描述符不再以「每个后端一个文件」的形式参与文件同步，而是存在**一份
- * 清单**里，通过「读令牌 → 条件提交 → 冲突重读重放」的方式更新：
+ * 清单**里：
  *
  *     .meta/backends.manifest.json
  *     { "version": 2, "revision": 7, "updatedAt": 1699999999999,
@@ -10,12 +10,13 @@
  *
  * 三条硬约束：
  *
- *   1. **令牌不透明**：上层只透传 `token`，不解析它是 ETag、blob sha 还是内容
- *      哈希 —— 后端自己知道怎么比。
+ *   1. **不新增接口、不认识后端**：只用 ZenFS 已有的 `readFile` / `writeFile`
+ *      （外加可选 `stat` 只为记录），不引入 token / ETag / sha 之类的专用能力，
+ *      也不写 `if (type === 'Gitee')`。任何后端只要能读写文件就能承载清单。
  *   2. **提交幂等**：内容没变就不写（`committed=false`）；重试同一批操作不会
  *      产生第二次写入，也不会让 revision 无端增长。
- *   3. **冲突只重放自己的操作**：412 / 409 后重读整份清单，只把本次的 ops
- *      重新应用一遍，别人的条目原样保留（不做全量三方合并）。
+ *   3. **写后校验替代条件写**：写完立刻读回，逐条核对自己的 ops 是否落地；
+ *      没落地说明中间被别人覆盖过，重读整份清单、只重放自己的 ops 再来一次。
  *
  * 过渡期：`projectLegacyFiles()` 把清单投影成旧版客户端认识的
  * `.meta/backends/{id}.json` 影子文件，保证老客户端仍能读到后端列表。
@@ -26,29 +27,40 @@ import { applyBackendOps, computeBackendKey, parseBackendKey, stableStringify, t
 export const MANIFEST_PATH = '.meta/backends.manifest.json';
 export const MANIFEST_VERSION = 2;
 
-/** 一次写入的冲突错误（令牌过期 / 别人抢先写了）。 */
+/** 写入没有生效（被别的写入覆盖，或者远端回读不到自己的内容）。 */
 export class ManifestConflictError extends Error {
-  constructor(message = 'manifest revision conflict') {
+  constructor(message = 'manifest write not confirmed') {
     super(message);
     this.name = 'ManifestConflictError';
   }
 }
 
 /**
- * 远端「带令牌的文本读写」。
+ * 清单需要的文件能力 —— 就是 ZenFS 已有的 `readFile` / `writeFile`。
  *
- * 实现方（Gitee / RemoteStorage / 本地 IndexedDB）各自决定 token 是什么，
- * 上层只负责原样回传。
+ * 刻意只有一个结构子集：不引入 token、不要 `getRevision`、不区分后端类型。
+ * `config-repo` 里的 `cachedFS`、副本的 `SyncableFS`、测试里的内存实现都直接满足。
  */
-export interface RevisionedTextStore {
-  /** 读取；不存在返回 null。 */
-  read(path: string): Promise<{ text: string; token: string } | null>;
-  /**
-   * 条件写。
-   * - `token === null`：仅当路径不存在时创建，已存在则抛 `ManifestConflictError`；
-   * - 否则：仅当远端当前令牌等于它时才写，不等抛 `ManifestConflictError`。
-   */
-  write(path: string, text: string, token: string | null): Promise<{ token: string }>;
+export interface ManifestFileSystem {
+  readFile(path: string): Promise<Uint8Array | ArrayBuffer | string>;
+  writeFile(path: string, data: Uint8Array): Promise<void>;
+}
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function toText(raw: Uint8Array | ArrayBuffer | string): string {
+  if (typeof raw === 'string') return raw;
+  if (raw instanceof Uint8Array) return textDecoder.decode(raw);
+  return textDecoder.decode(new Uint8Array(raw));
+}
+
+function isMissing(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code;
+  if (code === 'ENOENT') return true;
+  const status = (err as { status?: number; httpStatus?: number } | null)?.status
+    ?? (err as { httpStatus?: number } | null)?.httpStatus;
+  return status === 404;
 }
 
 export interface ManifestEntry {
@@ -224,41 +236,43 @@ export function parseManifest(text: string): ParsedManifest {
 
 export interface ManifestSnapshot {
   manifest: BackendManifest;
-  /** 原样保存，提交时回传；`null` 表示远端还不存在这份清单。 */
-  token: string | null;
+  /** 读到时的原始文本；`null` 表示这份清单还不存在。 */
   text: string | null;
   problems: ParsedManifest['problems'];
 }
 
-export async function readManifest(store: RevisionedTextStore, path = MANIFEST_PATH): Promise<ManifestSnapshot> {
-  const raw = await store.read(path);
-  if (!raw) return { manifest: emptyManifest(), token: null, text: null, problems: [] };
-  const parsed = parseManifest(raw.text);
-  return { manifest: parsed.manifest, token: raw.token, text: raw.text, problems: parsed.problems };
+export async function readManifest(fs: ManifestFileSystem, path = MANIFEST_PATH): Promise<ManifestSnapshot> {
+  let text: string;
+  try {
+    text = toText(await fs.readFile(path));
+  } catch (err) {
+    if (isMissing(err)) return { manifest: emptyManifest(), text: null, problems: [] };
+    throw err;
+  }
+  const parsed = parseManifest(text);
+  return { manifest: parsed.manifest, text, problems: parsed.problems };
 }
 
 export interface CommitResult {
   committed: boolean;
   manifest: BackendManifest;
-  token?: string;
   /** 实际尝试次数（0 表示第一次就判定为无操作）。 */
   attempts: number;
   problems: ParsedManifest['problems'];
 }
 
-export interface CommitOptions<T extends object> {
+export interface CommitOptions {
   path?: string;
   maxRetries?: number;
   /** 时钟注入，便于测试断言 updatedAt。 */
   now?: () => number;
-  /** 每次因冲突重读时回调，便于记录 / 观测。 */
+  /** 每次写后校验失败、准备重读重放时回调。 */
   onConflict?: (attempt: number) => void;
   /**
    * 提交前的整份清单校验（唯一键、引用完整性、零后端策略…）。
    * 抛错即中止，不写远端。
    */
   validate?: (manifest: BackendManifest) => void;
-  _entryType?: T;
 }
 
 function entriesToState(entries: ManifestEntry[]): Record<BackendKey, ManifestEntry> {
@@ -268,33 +282,56 @@ function entriesToState(entries: ManifestEntry[]): Record<BackendKey, ManifestEn
 }
 
 /**
+ * 写后校验：把「刚写下去的 ops 是否真的在远端」逐条核对一遍。
+ *
+ * 这一步替代了条件写。它不能消除并发窗口，但能把「我的写入被覆盖」变成
+ * **可观测的事实**，从而重试；而不是静默丢掉一条 backend。
+ */
+export function opsLanded(
+  readBack: BackendManifest,
+  ops: BackendOp<ManifestEntry>[],
+): boolean {
+  const state = entriesToState(readBack.backends);
+  for (const op of ops) {
+    if (op.op === 'put') {
+      const actual = state[op.key];
+      if (!actual) return false;
+      if (stableStringify(actual) !== stableStringify(op.entry)) return false;
+    } else if (op.key in state) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * 把一批幂等操作提交到清单。
  *
- * - 内容未变 → `committed: false`，不产生写请求，revision 不变；
- * - 令牌过期 → 重读、重放**本次** ops、再写，最多 `maxRetries` 次；
- * - 次数耗尽 → 抛错（绝不「放弃条件写、直接覆盖」）。
+ * - 内容未变 → `committed: false`，**不产生写请求**，revision 不变；
+ * - 写完读回、自己的 ops 没全落地 → 重读整份清单、只重放本次 ops、再写，
+ *   最多 `maxRetries` 次；
+ * - 次数耗尽 → 抛错，并保留最后一次读到的远端状态（调用方据此报冲突）。
+ *
+ * 全程只用 `readFile` / `writeFile`：不新增接口，也不针对任何后端类型。
  */
 export async function commitBackendOps(
-  store: RevisionedTextStore,
+  fs: ManifestFileSystem,
   ops: BackendOp<ManifestEntry>[],
-  options: CommitOptions<ManifestEntry> = {},
+  options: CommitOptions = {},
 ): Promise<CommitResult> {
   const path = options.path ?? MANIFEST_PATH;
   const maxRetries = options.maxRetries ?? 5;
   const now = options.now ?? (() => Date.now());
 
+  let lastProblems: ParsedManifest['problems'] = [];
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const snapshot = await readManifest(store, path);
+    const snapshot = await readManifest(fs, path);
+    lastProblems = snapshot.problems;
     const applied = applyBackendOps<ManifestEntry>(entriesToState(snapshot.manifest.backends), ops);
 
     if (!applied.changed) {
-      return {
-        committed: false,
-        manifest: snapshot.manifest,
-        token: snapshot.token ?? undefined,
-        attempts: attempt,
-        problems: snapshot.problems,
-      };
+      return { committed: false, manifest: snapshot.manifest, attempts: attempt, problems: snapshot.problems };
     }
 
     const next: BackendManifest = {
@@ -305,17 +342,24 @@ export async function commitBackendOps(
     };
     options.validate?.(next);
 
-    try {
-      const { token } = await store.write(path, serializeManifest(next), snapshot.token);
-      return { committed: true, manifest: next, token, attempts: attempt, problems: snapshot.problems };
-    } catch (err) {
-      if (!(err instanceof ManifestConflictError) || attempt === maxRetries) throw err;
-      options.onConflict?.(attempt + 1);
-      // 重读后只重放本次 ops —— 别人的条目在 snapshot 里，会原样保留。
+    await fs.writeFile(path, textEncoder.encode(serializeManifest(next)));
+
+    // 读回校验：只有「自己的 ops 确实在远端」才算提交成功。
+    const readBack = await readManifest(fs, path);
+    if (opsLanded(readBack.manifest, ops)) {
+      return { committed: true, manifest: readBack.manifest, attempts: attempt, problems: snapshot.problems };
     }
+
+    if (attempt === maxRetries) {
+      throw new ManifestConflictError(
+        `manifest write not confirmed after ${attempt + 1} attempts (${ops.length} ops)`,
+      );
+    }
+    options.onConflict?.(attempt + 1);
+    // 重读后只重放本次 ops —— 别人的条目在 snapshot 里，会原样保留。
   }
 
-  throw new ManifestConflictError('manifest commit retries exhausted');
+  throw new ManifestConflictError(`manifest commit retries exhausted (problems: ${lastProblems.length})`);
 }
 
 // ---------------------------------------------------------------------------
