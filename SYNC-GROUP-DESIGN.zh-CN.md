@@ -95,8 +95,8 @@
 | `/.meta/backends/{id}.json`                                    | 组拓扑增删改                | **是**                                                   | 权威后端全文，含 `options`（凭证）与 `createdAt`                     |
 | `/.meta/tombstones/{encoded}.json`                             | 删除路径                  | **是**                                                   | 删除意图的唯一账本，必须跨端可见                                        |
 | `/.meta/versions/{encoded}.json`                               | `VersionStore.record` | 是（数据组 `features.versions` 开启时）                          | `{version, hash, author, timestamp}`                    |
-| `/.meta/conflicts/{conflictId}/`                               | 冲突归档                  | 是                                                       | `source` / `target` / `meta.json` / `resolved`          |
-| `/.meta/.deleted`、`/.meta/.conflicts`、`/.meta/app-data-groups` | 已停写                   | 是（当普通内容）                                                | `isDeletableLegacyMetaPath()` 允许清理（group-meta.ts:178）   |
+| `/.meta/conflicts/{conflictId}/`                               | 冲突归档                  | **否**（永久排除，0.13.2 起）                                     | `source` / `target` / `meta.json` / `resolved`；只做本地备份，跨设备搬运会在对端制造新冲突 |
+| `/.meta/.deleted`、`/.meta/.conflicts`、`/.meta/app-data-groups` | 已停写                   | `/.meta/.conflicts` 否（同冲突归档）；其余是（当普通内容）                     | `isDeletableLegacyMetaPath()` 允许清理（group-meta.ts:178）   |
 | `/.config/**`                                                  | 仅配置组                  | 仅配置组；数据组完全不看（`CONFIG_ONLY_PREFIXES`，config-repo.ts:262） |                                                         |
 | `/.config/config-sync-group.json`                              | 配置组                   | 是                                                       | 只有显示名（`ConfigSyncGroupDescriptor` 无 `backends`）         |
 | `/.config/app-data-groups/{appId}/{id}.json`                   | 配置组                   | 是                                                       | 引导副本：`id/groupType/instanceId/name/features`（无 `backends`） |

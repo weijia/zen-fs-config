@@ -18,7 +18,7 @@
 
 5. **本地 / 远端身份不同时，绝不合并数据**。建同步对之前先读远端 `/.meta/group.json`：`kind` 不同、`id` 不同、`instanceId` 不同、读不到，全部判 `conflict` 并**跳过该后端**（不建对 = 数据永不搬运）；只有"远端还没有身份"才由本组认领（`group-identity.ts:161-244`、`config-repo.ts:3126-3170`）。
 
-6. **配置组会留冲突档，数据组默认不留**。配置组给每个 `SyncPair` 注册了 `conflict` 处理器，落 `/.meta/conflicts/<ts>_<path>/source|target|meta.json`；数据组没有注册该处理器，`features.conflicts` 默认也是 `false`（`config-repo.ts:2016-2019`、`193-199`、`186-191`）。
+6. **配置组会留冲突档，数据组默认不留**。配置组给每个 `SyncPair` 注册了 `conflict` 处理器，落 `/.meta/conflicts/<ts>_<path>/source|target|meta.json`；数据组没有注册该处理器，`features.conflicts` 默认也是 `false`（`config-repo.ts:2016-2019`、`193-199`、`186-191`）。**冲突归档本身不参与同步**（`PERMANENT_SYNC_EXCLUSIONS`，含旧的 `.meta/.conflicts`）：它只是本机排查用的备份，推到对端只会被再当成"本地多出来的文件"制造新冲突。
 
 ---
 
@@ -416,7 +416,7 @@ flowchart TD
 | 墓碑 | `/.meta/tombstones`，24h / 占位 10min | 同上，另一份 `TombstoneStore` 实现，语义一致 |
 | 身份边界 | `kind=config`、`id=config` | `kind=data`、`id=groupId` |
 | 引导副本 | 写入者：`.config/app-data-groups/...` | 读取者：只用于发现拓扑，权威仍是组内 `.meta/backends` |
-| 额外排除项 | 永久排除 `/.meta/group.json` | 永久排除 `/.config`、`/nodes`、`/shared`、`/.meta/group.json` |
+| 额外排除项 | 永久排除 `/.meta/group.json`、冲突归档 `/.meta/conflicts`、`/.meta/.conflicts` | 永久排除 `/.config`、`/nodes`、`/shared`、`/.meta/group.json`、`/.meta/conflicts`、`/.meta/.conflicts` |
 
 ---
 

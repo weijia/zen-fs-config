@@ -212,6 +212,7 @@ read ──►│ manifest (文本)   │
 | `src/__tests__/backend-manifest-new-node.test.ts` | B7 共 1 条（新页面先加后端、再首次连同一个远端，远端列表不被覆盖） |
 | `src/__tests__/backend-pool.test.ts` | E1–E8 共 13 条（共享 / 隔离 / 引用计数 / 重建 / 并发 / 失败重试 / key 稳定 / 幂等释放） |
 | `src/__tests__/tombstone-legacy-deletedAt.test.ts` | L1–L5 共 5 条（旧墓碑不到期 / 读取补时间 / GC 不回收 / 重复删幂等 / 重建后刷新，见第 10 节） |
+| `src/__tests__/conflict-archive-sync.test.ts` | 2 条（冲突归档 `.meta/conflicts`、`.meta/.conflicts` 默认不参与同步：配置组与数据组各一条，含"普通数据仍同步"的对照） |
 
 已接线（配置组后端列表）：清单权威、连接时直读对账、提交后推送到各副本、清单移出文件同步。
 
