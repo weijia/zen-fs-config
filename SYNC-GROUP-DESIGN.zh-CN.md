@@ -96,6 +96,7 @@
 | `/.meta/tombstones/{encoded}.json`                             | 删除路径                  | **是**                                                   | 删除意图的唯一账本，必须跨端可见                                        |
 | `/.meta/versions/{encoded}.json`                               | `VersionStore.record` | 是（数据组 `features.versions` 开启时）                          | `{version, hash, author, timestamp}`                    |
 | `/.meta/conflicts/{conflictId}/`                               | 冲突归档                  | **否**（永久排除，0.13.2 起）                                     | `source` / `target` / `meta.json` / `resolved`；只做本地备份，跨设备搬运会在对端制造新冲突 |
+| `/.meta/local/paused-backends.json`                            | `setBackendPaused()`  | **否**（永久排除，0.13.3 起）                                     | `{schemaVersion:1, ids:[backendId]}`；**本机**暂停了哪些后端。跟着同步走等于一台机器暂停=全体暂停，所以必须排除 |
 | `/.meta/.deleted`、`/.meta/.conflicts`、`/.meta/app-data-groups` | 已停写                   | `/.meta/.conflicts` 否（同冲突归档）；其余是（当普通内容）                     | `isDeletableLegacyMetaPath()` 允许清理（group-meta.ts:178）   |
 | `/.config/**`                                                  | 仅配置组                  | 仅配置组；数据组完全不看（`CONFIG_ONLY_PREFIXES`，config-repo.ts:262） |                                                         |
 | `/.config/config-sync-group.json`                              | 配置组                   | 是                                                       | 只有显示名（`ConfigSyncGroupDescriptor` 无 `backends`）         |
@@ -474,6 +475,28 @@ const unsubscribe = repo.onSyncEvent((event) => {
 - 本地 target 的 `unlink` 是 no-op：本地多出的文件每轮都产生无害的「跳过删除」结果。
 - 远端必须**已有**本组 `.meta/group.json` 且 `kind/id/instanceId` 一致；只读后端从不认领、不改写、不写 alias，缺失或不一致只报冲突（`canAdoptRemoteInstance` 仍可用于仅实例不一致的情形）。
 - 不参与墓碑确认与 GC 法定人数；`setGroupInstanceId(..., { rewriteRoots: true })` 跳过只读根；端点去重把 `ro` 与 `rw` 视为不同，同一远端可以同时有可写副本和只读镜像。
+
+### 4.7 本机暂停某个后端（`setBackendPaused`，0.13.3 起）
+
+「暂停」是**这台机器自己的决定**，和「删除」「只读」都不同：
+
+| | 删除 `removeBackend` | 只读 `accessMode:'ro'` | 暂停 `setBackendPaused` |
+|---|---|---|---|
+| 描述符 `/.meta/backends/{id}.json` | 删（清单里也删） | 保留（`accessMode` 参与身份） | **不动**（暂停不是配置变更） |
+| 其它设备受影响 | 是（清单同步） | 是 | **否**（状态只写 `/.meta/local/`） |
+| 本机启动时 | 不再连 | 照常连（pull-only） | **连实例都不建，零网络** |
+| 远端请求 | 每轮照常 | 每轮拉取 | **零（连 `shouldSync`/`preSyncHook` 都不跑）** |
+| 恢复 | —— | 改回 `rw` | `setBackendPaused(id,false)`：立即一次全量对账 |
+| 适用 | 真的不要这个后端了 | 只读镜像 | 换网/省流量/临时避开故障节点 |
+
+实现要点（两侧同一套）：
+
+1. **持久化**：`/.meta/local/paused-backends.json`（`{schemaVersion:1, ids:[...]}`），该目录在两个类的 `PERMANENT_SYNC_EXCLUSIONS` 里，永不参与同步。
+2. **副本挪表**：暂停时把副本从 `replicaBackends`（数据组 `dataBackends`）挪到 `pausedReplicas`（`pausedDataBackends`）。所有遍历主表的流程——墓碑预取/确认、`syncMetaToReplicas`、`pushManifestTo`、`getBackendInstances`、GC 法定人数——自动跳过，不用逐个补判断，也就不会漏。
+3. **引擎侧**：`zen-fs-sync` 的 `SyncPair.pause()` 置 `Paused` 状态、停轮询、`sync()` 早退 `{skipped:true}`；`resume()` 清空快照 → 下一轮必然全量比对（这就是「恢复即对账」的来源，不额外写同步逻辑）。
+4. **状态口径**：`listBackends()` 返回项带 `paused: true`；`BackendSyncState` 只有 `{backendId}`（没有 pairId、**没有 error**）——暂停不是错误，UI 显示「已暂停（本机）」。
+5. **启动**：`setupSync`（配置组）与 `runRemoteSetup` 阶段 1（数据组）在**读任何远端之前**就跳过暂停项，因此重启后暂停的后端同样零请求。
+6. **边界处理**：`addBackend` 会清掉同 id 的暂停标记（显式重加=要它同步）；`removeBackend` 会把暂停副本一并清掉、交还实例；`replaceBackend` 先摘标记再重建，成功后按原状态重新暂停；数据组「恢复但本机没有 pair」时走 `connectOneDataBackend()` 单条重连。
 
 ***
 

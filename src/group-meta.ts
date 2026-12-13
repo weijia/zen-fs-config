@@ -204,6 +204,17 @@ export const LEGACY_APP_DATA_GROUPS_DIR = `${META_DIR}/app-data-groups`;
 export const CONFIG_DIR = '/.config';
 
 /**
+ * 只在**本机**成立的元数据目录（永不参与内容同步）。
+ *
+ * 目前放的是 `paused-backends.json`：用户暂停了哪些后端。「暂停」是一台机器
+ * 自己的决定（那台机器可能网络受限、或在省流量），一旦跟着同步跑到别的设备，
+ * 一台机器暂停就变成了全体暂停。所以这个目录必须写进同步排除表。
+ */
+export const META_LOCAL_DIR = `${META_DIR}/local`;
+/** 本机暂停的后端 id 列表：`{ "schemaVersion": 1, "ids": ["gitee", ...] }`。 */
+export const PAUSED_BACKENDS_FILE = `${META_LOCAL_DIR}/paused-backends.json`;
+
+/**
  * 是否属于「可以当普通残留清掉」的旧版元数据路径。
  *
  * 删除账本迁到 `/.meta/tombstones/`、冲突记录迁到 `/.meta/conflicts/`、数据组

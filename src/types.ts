@@ -22,6 +22,11 @@ export interface BackendDescriptor {
   options: Record<string, unknown>;
   /** Human-readable description. */
   description?: string;
+  /**
+   * 本机暂停标记（运行时视图，不落进描述符文件）。
+   * 见 `SyncGroupHandle.setBackendPaused`。
+   */
+  paused?: boolean;
 }
 
 /** Content of `.meta/backends.json`. */
@@ -369,6 +374,13 @@ export interface AppDataBackendDescriptor {
    */
   accessMode?: 'rw' | 'ro';
   description?: string;
+  /**
+   * 本机暂停标记（运行时视图，**不落进** `.meta/backends/{id}.json`）。
+   *
+   * 由 `setBackendPaused()` 维护，持久化在 `.meta/local/paused-backends.json`；
+   * `listBackends()` 返回的条目会带上它，UI 据此显示「已暂停（本机）」。
+   */
+  paused?: boolean;
   /**
    * Optional creation timestamp (ms). Used when deduplicating backends that
    * point to the same endpoint — the OLDEST one is kept. Backends without
@@ -769,6 +781,22 @@ export interface SyncGroupHandle {
     credential?: BackendCredentialRef,
   ): Promise<void>;
   removeBackend(id: string): Promise<void>;
+  /**
+   * 暂停 / 恢复某个后端在本机的同步。
+   *
+   * 暂停是**本机事实**：不写进 `.meta/backends/{id}.json`（那里会跟着同步走到
+   * 别的设备，一台机器暂停就等于全体暂停），只记在
+   * `.meta/local/paused-backends.json`，而 `.meta/local/` 永不参与内容同步。
+   *
+   * 暂停期间的语义：
+   * - 重启时跳过该后端，**不建实例、零网络请求**；
+   * - 该后端不参与墓碑预取/确认、清单推送、元数据推送；
+   * - `listBackends()` 的条目带 `paused: true`。
+   *
+   * 恢复时立即做一次全量对账（引擎在暂停时清空了快照），并重新 watch。
+   * 旧版本没有该方法，调用方按可选处理。
+   */
+  setBackendPaused?(id: string, paused: boolean): Promise<void>;
   listBackends(): AppDataBackendDescriptor[];
   /**
    * 该组**声明**的后端列表（权威定义，允许尚未连接成功的条目）。

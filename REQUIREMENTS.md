@@ -122,6 +122,7 @@
 - FR5.1：每个后端存为独立文件（原子增删，不重写整份拓扑）：**配置组与数据组的权威位置统一为 `.meta/backends/{id}.json`**，随组同步；`.config/backends/{id}.json` 为历史位置，自 0.7 起**不再读取也不再写入**（仅在删除后端时尽力清理残留）。后端 id 会变成文件名，写入前必须校验（禁止 `/`、`\`、`..`）。
 - FR5.2（config-sync）：`addBackend` 必须按 **`type + options`（稳定 key，递归排序字段顺序）** 去重 —— 相同配置不同 id 应拒绝并提示复用已有 id；`readAllBackendDescriptors` 在读取时也应删除重复（保留最早 mtime）。
 - FR5.3（data-sync 组）：**当前仅按 `id` 去重**，不按参数去重（已知缺口，见 §8）。
+- FR5.4：`setBackendPaused(id, paused)`（0.13.3，配置组与数据组都有）暂停的是**本机**的同步：只写 `.meta/local/paused-backends.json`，**不写** `.meta/backends/{id}.json`、也不改 `enabled`；暂停期间不建实例、零远端请求、不参与墓碑/清单推送，`listBackends()` 返回项带 `paused:true`；恢复时立即一次全量对账。`/.meta/local/` 在两个类的永久排除表里。旧的 `enabled:false` 字段仍然兼容（跳过后端但不持久化本机意图）。
 
 **验收**：config-sync 下 `addBackend('b','Gitee',{owner:'x',token:'y'})` 与 `addBackend('c','Gitee',{token:'y',owner:'x'})` 视为重复；data-sync 组下两者会被当作两个独立后端。
 

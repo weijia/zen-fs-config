@@ -113,6 +113,8 @@ import {
   CONFIG_DIR,
   CONFLICTS_DIR,
   LEGACY_CONFLICTS_DIR,
+  META_LOCAL_DIR,
+  PAUSED_BACKENDS_FILE,
   TOMBSTONES_DIR,
   LEGACY_TOMBSTONES_DIR,
   VERSIONS_DIR,
@@ -137,6 +139,7 @@ import {
   purgeTombstonedTree,
   serializeTombstone,
   writeFileOverwrite,
+  ensureParentDir,
   TombstoneStore,
   VersionStore,
   ConflictStore,
@@ -541,6 +544,22 @@ export class ConfigRepo implements IConfigRepo {
     string,
     { instance: any; syncable: SyncableFS; pairId: string; shared?: SharedBackendHandle }
   >;
+  /**
+   * 被本机暂停的副本。
+   *
+   * 暂停时把副本从 {@link replicaBackends} **挪到这里**，而不是留在原表里加
+   * 判断：所有遍历 `replicaBackends` 的流程（墓碑预取/确认、清单推送、
+   * `syncMetaToReplicas`、`pushManifestTo`、`getBackendInstances`…）都会自动
+   * 跳过暂停项，不必逐个补过滤，也就不会漏。
+   */
+  private pausedReplicas: Map<
+    string,
+    { instance: any; syncable: SyncableFS; pairId: string; shared?: SharedBackendHandle }
+  > = new Map();
+  /** 本机暂停的后端 id（`replicaBackends` + `pausedReplicas` 的子集）。 */
+  private pausedBackendIds = new Set<string>();
+  /** 暂停清单是否已从 `.meta/local/paused-backends.json` 读进内存。 */
+  private pausedStateLoaded = false;
   private appDataGroups: Map<string, AppDataGroupImpl> = new Map();
   private onConflictCallback?: (conflict: ConflictInfo) => Promise<unknown | null>;
   private disposed = false;
@@ -599,6 +618,10 @@ export class ConfigRepo implements IConfigRepo {
     `${CONFLICTS_DIR}/`,
     LEGACY_CONFLICTS_DIR,
     `${LEGACY_CONFLICTS_DIR}/`,
+    // `.meta/local/` 只存「本机事实」（目前是暂停了哪些后端）。它一旦跟着同步
+    // 走到别的设备，一台机器暂停就等于全体暂停 —— 必须排除。
+    META_LOCAL_DIR,
+    `${META_LOCAL_DIR}/`,
   ];
   private readonly tombstoneExcludePrefixes: string[] = [...ConfigRepo.PERMANENT_SYNC_EXCLUSIONS];
   private readonly syncFilter: SyncFilter = { excludePrefixes: this.tombstoneExcludePrefixes };
@@ -2056,12 +2079,128 @@ export class ConfigRepo implements IConfigRepo {
   /** Registered replica backend descriptors (excludes the implicit local primary). */
   listBackends(): AppDataBackendDescriptor[] {
     this.assertNotDisposed();
-    return [...this.backendDescriptorCache];
+    return this.backendDescriptorCache.map((desc) =>
+      this.pausedBackendIds.has(desc.id) ? { ...desc, paused: true } : { ...desc },
+    );
   }
 
   /** 配置组的权威后端列表（`.meta/backends/`），与 `listBackends()` 相同。 */
   listDeclaredBackends(): AppDataBackendDescriptor[] {
     return this.listBackends();
+  }
+
+  // -----------------------------------------------------------------------
+  // Pause / resume a backend on THIS device
+  // -----------------------------------------------------------------------
+
+  /**
+   * 读 `.meta/local/paused-backends.json`（幂等，只读一次）。
+   *
+   * 文件不存在或坏掉一律按「没有暂停」处理：暂停是省事的开关，不是数据正确性
+   * 的一部分，读不出来不该把整个连接卡死。
+   */
+  private async loadPausedBackends(): Promise<void> {
+    if (this.pausedStateLoaded) return;
+    this.pausedStateLoaded = true;
+    try {
+      const raw = await this.cachedFS.readFile(PAUSED_BACKENDS_FILE);
+      const text = new TextDecoder().decode(toUint8Array(raw));
+      const parsed = JSON.parse(text) as { ids?: unknown };
+      if (Array.isArray(parsed?.ids)) {
+        for (const id of parsed.ids) {
+          if (typeof id === 'string' && id) this.pausedBackendIds.add(id);
+        }
+      }
+      if (this.pausedBackendIds.size > 0) {
+        log.log(`[ConfigRepo] paused backends on this device: ${[...this.pausedBackendIds].join(',')}`);
+      }
+    } catch (err) {
+      if (!isNotFoundError(err)) {
+        log.warn('[ConfigRepo] failed to read paused-backends.json, assuming none paused:', err);
+      }
+    }
+  }
+
+  /** 落盘暂停清单（本地事实，`.meta/local/` 已在同步排除表里）。 */
+  private async savePausedBackends(): Promise<void> {
+    try {
+      await ensureParentDir(this.cachedFS as any, PAUSED_BACKENDS_FILE);
+      const body = JSON.stringify(
+        { schemaVersion: 1, ids: [...this.pausedBackendIds].sort() },
+        null,
+        2,
+      );
+      await writeFileOverwrite(this.cachedFS as any, PAUSED_BACKENDS_FILE, body);
+    } catch (err) {
+      log.warn('[ConfigRepo] failed to persist paused-backends.json:', err);
+    }
+  }
+
+  /**
+   * 暂停 / 恢复某个后端在本机的同步。见 `SyncGroupHandle.setBackendPaused`。
+   *
+   * 暂停 = 把副本从 `replicaBackends` 挪到 `pausedReplicas` + `engine.pausePair`，
+   * 因此该后端既不会发请求，也不会被墓碑/清单/元数据那几套流程碰到。
+   * 恢复 = 挪回去 + `resumePair` + 立刻全量对账 + 重新 watch；
+   * 如果本机启动时就因为暂停而没建过 pair，走 `setupReplica()` 重新接上。
+   */
+  async setBackendPaused(id: string, paused: boolean): Promise<void> {
+    this.assertNotDisposed();
+    if (id === LOCAL_IDB_BACKEND_ID) {
+      throw new Error('Cannot pause the local primary backend');
+    }
+    await this.loadPausedBackends();
+
+    const known = this.backendDescriptorCache.some((b) => b.id === id)
+      || this.replicaBackends.has(id)
+      || this.pausedReplicas.has(id);
+    if (!known) {
+      throw new Error(`Backend "${id}" not found`);
+    }
+
+    if (paused) {
+      if (this.pausedBackendIds.has(id)) return;
+      this.pausedBackendIds.add(id);
+      // 先落盘：宁可多一次写，也不要「崩在中间 → 重启后照常同步」。
+      await this.savePausedBackends();
+
+      const replica = this.replicaBackends.get(id);
+      if (replica) {
+        this.syncEngine.pausePair(replica.pairId);
+        this.replicaBackends.delete(id);
+        this.pausedReplicas.set(id, replica);
+        this.backendStates.set(id, { backendId: id });
+      }
+      log.log(`[ConfigRepo] backend "${id}" paused on this device`);
+      return;
+    }
+
+    if (!this.pausedBackendIds.has(id)) return;
+    this.pausedBackendIds.delete(id);
+    await this.savePausedBackends();
+
+    const replica = this.pausedReplicas.get(id);
+    if (replica) {
+      this.pausedReplicas.delete(id);
+      this.replicaBackends.set(id, replica);
+      this.syncEngine.resumePair(replica.pairId);
+      this.backendStates.set(id, { backendId: id, pairId: replica.pairId });
+      // 恢复即对账：resume() 已清掉旧快照，这一轮会把暂停期间的差异整个比一遍。
+      try {
+        await this.syncEngine.sync(replica.pairId);
+      } catch (err) {
+        log.warn(`[ConfigRepo] resume sync for "${id}" failed:`, err);
+      }
+      this.syncEngine.watch(replica.pairId);
+      log.log(`[ConfigRepo] backend "${id}" resumed, full reconcile done`);
+      return;
+    }
+
+    // 本机启动时它还是暂停的 → 没有 pair。按原描述符重新接一次。
+    const desc = this.backendDescriptorCache.find((b) => b.id === id);
+    if (!desc) return;
+    await this.setupReplica(desc.id, desc.type, desc.options, desc.description);
+    log.log(`[ConfigRepo] backend "${id}" resumed by reconnecting (no pair existed)`);
   }
 
   /** Update the config-sync group's display name only. */
@@ -2212,6 +2351,15 @@ export class ConfigRepo implements IConfigRepo {
       }
     }
     this.replicaBackends.clear();
+    // 暂停的副本也连着远端，一样要交还实例。
+    for (const [_id, replica] of this.pausedReplicas) {
+      if (replica.shared) {
+        await replica.shared.release();
+      } else if (replica.instance?.dispose) {
+        await replica.instance.dispose();
+      }
+    }
+    this.pausedReplicas.clear();
 
     for (const [_id, group] of this.appDataGroups) {
       await group.dispose();
@@ -2310,12 +2458,29 @@ export class ConfigRepo implements IConfigRepo {
   ): Promise<void> {
     log.log(`[ConfigRepo] setupSync: ${backends.length} backends, primary=${primaryBackendId} pollInterval=${pollIntervalMs ?? 'default'}ms`);
 
+    // 本机暂停的后端：连实例都不建，零网络请求。
+    await this.loadPausedBackends();
+
+    // 先把权威描述符读进缓存。如果**所有**后端都暂停了，下面不会走到任何
+    // reconcile 分支，缓存是空的话 UI 就一个后端都看不到 —— 连「已暂停」
+    // 都没得显示，用户也就没法点恢复。
+    try {
+      await this.readAllBackendDescriptors();
+    } catch (err) {
+      log.warn('[ConfigRepo] setupSync: preloading backend descriptors failed:', err);
+    }
+
     const wanted: BackendDescriptor[] = [];
     const seenIds = new Set<string>();
     for (const desc of backends) {
       if (desc.id === primaryBackendId) continue;
       if ((desc as any).enabled === false) {
         log.log(`[ConfigRepo] Skipping disabled replica: ${desc.id}`);
+        continue;
+      }
+      if (this.pausedBackendIds.has(desc.id)) {
+        log.log(`[ConfigRepo] Skipping paused replica (this device only): ${desc.id}`);
+        this.backendStates.set(desc.id, { backendId: desc.id });
         continue;
       }
       if (seenIds.has(desc.id)) {
@@ -3345,6 +3510,7 @@ export class ConfigRepo implements IConfigRepo {
 
   async getBackends(): Promise<BackendsMeta | null> {
     this.assertNotDisposed();
+    await this.loadPausedBackends();
     const descriptors = await this.readAllBackendDescriptors();
     // Always include the implicit local IndexedDB primary at the front
     const fullList: BackendDescriptor[] = [
@@ -3354,7 +3520,9 @@ export class ConfigRepo implements IConfigRepo {
         options: { storeName: '' }, // actual storeName / path is internal
         description: `Local ${this.localPrimaryTypeName} primary (implicit)`,
       },
-      ...descriptors,
+      ...descriptors.map((desc) =>
+        this.pausedBackendIds.has(desc.id) ? { ...desc, paused: true } : desc,
+      ),
     ];
     return { version: 1, backends: fullList };
   }
@@ -3472,6 +3640,12 @@ export class ConfigRepo implements IConfigRepo {
     }
 
     // Create backend instance, write descriptor, pair and initial sync.
+    // 显式「重新添加」同一个 id：把本机的暂停标记一并清掉，否则新加的后端会
+    // 立刻又处于暂停态，用户看不到同步。
+    await this.loadPausedBackends();
+    if (this.pausedBackendIds.delete(id)) {
+      await this.savePausedBackends();
+    }
     await this.setupReplica(id, type, options, description);
   }
 
@@ -3578,23 +3752,27 @@ export class ConfigRepo implements IConfigRepo {
     }
 
     const replica = this.replicaBackends.get(id);
+    // 暂停中的后端也连着远端（只是不跑同步）：删它同样要先把描述符从远端清掉，
+    // 否则别的设备的同步对会把这份描述符拉回去，后端就"复活"了。
+    const pausedReplica = this.pausedReplicas.get(id);
     // `.meta/backends/{id}.json` is authoritative; `.config/backends/{id}.json`
     // is a legacy residue that is only cleaned up best-effort (it is no longer
     // read, so a failed cleanup cannot resurrect the backend).
     const descPaths = [this.backendFilePath(id), this.legacyBackendFilePath(id)];
 
-    if (replica) {
+    if (replica || pausedReplica) {
       // Backend is actively registered — full cleanup path.
       // 1. Delete the descriptor file on the remote backend DIRECTLY.
       //    This must happen BEFORE removing the sync pair, because once the
       //    sync pair is gone, we can no longer reach the remote through the
       //    normal sync flow. Without this, the remote keeps the file and
       //    another backend's sync pair would pull it back.
+      const live = replica ?? pausedReplica!;
       for (const descPath of descPaths) {
         try {
-          await replica.instance.unlink(descPath);
+          await live.instance.unlink(descPath);
         } catch { /* not on remote */ }
-        await this.unlinkVersionSidecar(replica.instance, descPath);
+        await this.unlinkVersionSidecar(live.instance, descPath);
       }
 
       // 2. 清单是权威：删掉那条条目，文件只是残留。不写墓碑 —— 墓碑要传播
@@ -3603,17 +3781,18 @@ export class ConfigRepo implements IConfigRepo {
       await this.removeBackendDescriptor(id);
 
       // 3. Stop watching and remove sync pair
-      this.syncEngine.removePair(replica.pairId);
-      log.log(`[ConfigRepo] removeBackend: sync pair ${replica.pairId} removed`);
+      this.syncEngine.removePair(live.pairId);
+      log.log(`[ConfigRepo] removeBackend: sync pair ${live.pairId} removed`);
 
-      // 4. Remove from replica map
+      // 4. Remove from replica map（含暂停的那张表）
       this.replicaBackends.delete(id);
+      this.pausedReplicas.delete(id);
 
       // 5. 交还后端实例（池化实例只减引用，别的 repo 还在用就保留连接）
-      if (replica.shared) {
-        await replica.shared.release();
-      } else if (replica.instance?.dispose) {
-        await replica.instance.dispose();
+      if (live.shared) {
+        await live.shared.release();
+      } else if (live.instance?.dispose) {
+        await live.instance.dispose();
       }
     } else {
       // Backend is NOT in replicaBackends — this happens when:
@@ -3627,6 +3806,11 @@ export class ConfigRepo implements IConfigRepo {
 
     // 6. Trigger sync on remaining pairs so the remote cleanup lands.
     this.backendStates.delete(id);
+    // 删掉的后端不该留在暂停清单里，否则以后同一 id 被重新添加时会被莫名跳过。
+    await this.loadPausedBackends();
+    if (this.pausedBackendIds.delete(id)) {
+      await this.savePausedBackends();
+    }
     this.schedulePostDeleteSync();
 
     log.log(`[ConfigRepo] removeBackend: ${id} removed (manifest entry deleted, remote files cleaned)`);
@@ -3672,10 +3856,14 @@ export class ConfigRepo implements IConfigRepo {
     }
 
     // Tear down the old pair (descriptor stays; it is overwritten below).
-    const oldReplica = this.replicaBackends.get(id);
+    // 暂停中的后端也要先拆：它在 pausedReplicas 里照样占着一个远端连接。
+    await this.loadPausedBackends();
+    const wasPaused = this.pausedBackendIds.has(id);
+    const oldReplica = this.replicaBackends.get(id) ?? this.pausedReplicas.get(id);
     if (oldReplica) {
       this.syncEngine.removePair(oldReplica.pairId);
       this.replicaBackends.delete(id);
+      this.pausedReplicas.delete(id);
       if (oldReplica.shared) {
         try { await oldReplica.shared.release(); } catch { /* best effort */ }
       } else {
@@ -3684,12 +3872,17 @@ export class ConfigRepo implements IConfigRepo {
     }
 
     try {
+      // 暂停态下换参数：`.meta/backends` 该照常更新（那是全体设备共享的拓扑），
+      // 但本机仍要保持暂停 —— 先摘掉标记让 setupReplica 正常建对，再重新暂停。
+      if (wasPaused) this.pausedBackendIds.delete(id);
       await this.setupReplica(id, type, options, description ?? before.description);
+      if (wasPaused) await this.setBackendPaused(id, true);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       log.warn(`[ConfigRepo] replaceBackend: "${id}" failed, rolling back old options:`, err);
       try {
         await this.setupReplica(id, before.type, before.options, before.description);
+        if (wasPaused) await this.setBackendPaused(id, true);
       } catch (rollbackErr) {
         log.error(`[ConfigRepo] replaceBackend: rollback for "${id}" ALSO failed:`, rollbackErr);
       }
@@ -5552,6 +5745,14 @@ class AppDataGroupImpl implements AppDataGroup {
    */
   private remoteSetupPromise: Promise<void> | null = null;
   private dataBackends: Map<string, { instance: any; syncable: SyncableFS; pairId: string; desc: AppDataBackendDescriptor }> = new Map();
+  /**
+   * 本机暂停的数据后端。与配置组同一手法：暂停的副本挪出 `dataBackends`，
+   * 所有遍历 `dataBackends` 的流程（墓碑目标、确认、状态上报）自动跳过。
+   */
+  private pausedDataBackends: Map<string, { instance: any; syncable: SyncableFS; pairId: string; desc: AppDataBackendDescriptor }> = new Map();
+  /** 本机暂停的后端 id（`dataBackends` + `pausedDataBackends` 的子集）。 */
+  private pausedBackendIds = new Set<string>();
+  private pausedStateLoaded = false;
   private backendStates: Map<string, BackendSyncState> = new Map();
   private disposed = false;
   /** 同步对事件订阅者，见 `onSyncEvent()`。 */
@@ -5580,6 +5781,9 @@ class AppDataGroupImpl implements AppDataGroup {
     `${CONFLICTS_DIR}/`,
     LEGACY_CONFLICTS_DIR,
     `${LEGACY_CONFLICTS_DIR}/`,
+    // 与配置组一致：`.meta/local/` 只在本机成立，不参与内容同步。
+    META_LOCAL_DIR,
+    `${META_LOCAL_DIR}/`,
   ];
   private readonly tombstoneExcludePrefixes: string[] = [...AppDataGroupImpl.PERMANENT_SYNC_EXCLUSIONS];
   private readonly syncFilter: SyncFilter = { excludePrefixes: this.tombstoneExcludePrefixes };
@@ -6451,6 +6655,9 @@ class AppDataGroupImpl implements AppDataGroup {
     // 本地部分到这里就完整了（本地 fs / 墓碑 / 后端清单 / 本地身份）。
     // 远端探测与建对可放后台（deferRemote）：加载路径先让调用方拿到组，再等
     // whenBackendsReady()；创建路径保持旧的「全部就绪才返回」语义。
+    // 本机暂停清单：必须在建对之前读进内存，runRemoteSetup 才会跳过它。
+    await this.loadPausedBackends();
+
     this.remoteSetupPromise = this.runRemoteSetup().catch((err) => {
       log.error(`[AppDataGroup:${this.groupId}] background remote setup failed:`, err);
     });
@@ -6573,6 +6780,12 @@ class AppDataGroupImpl implements AppDataGroup {
     // 并发 + 逐项超时：串行时一个挂住的后端会把整组拖到「后端数 × 超时」。
     const prepared: PreparedDataBackend[] = [];
     await Promise.all(this._backends.map(async (desc) => {
+      // 本机暂停：不建实例、不读远端，零请求。状态里只标「暂停」不标错误。
+      if (this.pausedBackendIds.has(desc.id)) {
+        this.backendStates.set(desc.id, { backendId: desc.id });
+        log.log(`[AppDataGroup:${this.groupId}] skipping paused backend (this device only): ${desc.id}`);
+        return;
+      }
       let instance: any;
       try {
         // credentialMode=config 的后端描述符不含账号：连接前从配置同步组现取
@@ -7120,6 +7333,11 @@ class AppDataGroupImpl implements AppDataGroup {
     // 后台建对可能与 addBackend 竞争：等它先完成，避免同一后端建出两个 pair。
     await this.whenBackendsReady();
     assertValidBackendId(id);
+    // 显式重新添加 = 清掉本机暂停标记，否则新后端一加就又是暂停态。
+    await this.loadPausedBackends();
+    if (this.pausedBackendIds.delete(id)) {
+      await this.savePausedBackends();
+    }
     if (this.dataBackends.has(id)) {
       throw new Error(`Backend "${id}" already exists in data group "${this.groupId}"`);
     }
@@ -7231,14 +7449,16 @@ class AppDataGroupImpl implements AppDataGroup {
     // 同上：后台建对完成后再摘 pair，避免摘掉之后又被后台重新挂上。
     await this.whenBackendsReady();
     const backend = this.dataBackends.get(id);
+    const pausedBackend = this.pausedDataBackends.get(id);
     const desc = this._backends.find(b => b.id === id);
-    if (!backend && !desc) {
+    if (!backend && !pausedBackend && !desc) {
       throw new Error(`Backend "${id}" not found in data group "${this.groupId}"`);
     }
 
     // 数据组权威定义：墓碑 + unlink。墓碑让对端删除同名副本，避免「删除被复活」。
     // 必须在这个后端还挂着 pair 时跑一次墓碑 pass —— 否则它自己远端上的
     // `.meta/backends/{id}.json` 副本会留下来，下次连上又会被拉回来。
+    // 暂停中的后端同样连着远端（只是不跑同步），所以处理方式一样。
     await this.writeTombstoneFor(backendMetaFilePath(id));
     await this.runTombstonePass('removeBackend');
     await removeBackendMetaDescriptor(this.localFS, id);
@@ -7246,6 +7466,15 @@ class AppDataGroupImpl implements AppDataGroup {
     if (backend) {
       this.syncEngine.removePair(backend.pairId);
       this.dataBackends.delete(id);
+    }
+    if (pausedBackend) {
+      this.syncEngine.removePair(pausedBackend.pairId);
+      this.pausedDataBackends.delete(id);
+    }
+    // 删掉的后端不该留在暂停清单里。
+    await this.loadPausedBackends();
+    if (this.pausedBackendIds.delete(id)) {
+      await this.savePausedBackends();
     }
     this.backendStates.delete(id);
     this._backends = this._backends.filter(b => b.id !== id);
@@ -7256,15 +7485,18 @@ class AppDataGroupImpl implements AppDataGroup {
       features: this._declaredFeatures,
     });
 
-    if (backend?.instance?.dispose) {
-      await backend.instance.dispose();
+    const instance = backend?.instance ?? pausedBackend?.instance;
+    if (instance?.dispose) {
+      await instance.dispose();
     }
 
     log.log(`[AppDataGroup:${this.groupId}] removeBackend: ${id} removed`);
   }
 
   listBackends(): AppDataBackendDescriptor[] {
-    return Array.from(this.dataBackends.values()).map(b => b.desc);
+    return Array.from(this.dataBackends.values()).map((b) =>
+      this.pausedBackendIds.has(b.desc.id) ? { ...b.desc, paused: true } : b.desc,
+    );
   }
 
   /**
@@ -7272,7 +7504,155 @@ class AppDataGroupImpl implements AppDataGroup {
    * 这才是权威列表；`listBackends()` 只是「当前已连接」的视图。
    */
   listDeclaredBackends(): AppDataBackendDescriptor[] {
-    return this._backends.map((desc) => ({ ...desc }));
+    return this._backends.map((desc) =>
+      this.pausedBackendIds.has(desc.id) ? { ...desc, paused: true } : { ...desc },
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Pause / resume a backend on THIS device
+  // -------------------------------------------------------------------------
+
+  /** 读本组的 `.meta/local/paused-backends.json`（幂等）。 */
+  private async loadPausedBackends(): Promise<void> {
+    if (this.pausedStateLoaded) return;
+    this.pausedStateLoaded = true;
+    try {
+      const raw = await this.localFS.readFile(PAUSED_BACKENDS_FILE);
+      const text = new TextDecoder().decode(toUint8Array(raw));
+      const parsed = JSON.parse(text) as { ids?: unknown };
+      if (Array.isArray(parsed?.ids)) {
+        for (const id of parsed.ids) {
+          if (typeof id === 'string' && id) this.pausedBackendIds.add(id);
+        }
+      }
+      if (this.pausedBackendIds.size > 0) {
+        log.log(`[AppDataGroup:${this.groupId}] paused backends on this device: ${[...this.pausedBackendIds].join(',')}`);
+      }
+    } catch (err) {
+      if (!isNotFoundError(err)) {
+        log.warn(`[AppDataGroup:${this.groupId}] failed to read paused-backends.json, assuming none paused:`, err);
+      }
+    }
+  }
+
+  private async savePausedBackends(): Promise<void> {
+    try {
+      await ensureParentDir(this.localFS as any, PAUSED_BACKENDS_FILE);
+      const body = JSON.stringify(
+        { schemaVersion: 1, ids: [...this.pausedBackendIds].sort() },
+        null,
+        2,
+      );
+      await writeFileOverwrite(this.localFS as any, PAUSED_BACKENDS_FILE, body);
+    } catch (err) {
+      log.warn(`[AppDataGroup:${this.groupId}] failed to persist paused-backends.json:`, err);
+    }
+  }
+
+  /**
+   * 暂停 / 恢复某个数据后端在本机的同步。见 `SyncGroupHandle.setBackendPaused`。
+   */
+  async setBackendPaused(id: string, paused: boolean): Promise<void> {
+    if (this.disposed) throw new Error('DataSyncGroup has been disposed');
+    await this.whenBackendsReady();
+    await this.loadPausedBackends();
+    const declared = this._backends.find((b) => b.id === id);
+    if (!declared && !this.dataBackends.has(id) && !this.pausedDataBackends.has(id)) {
+      throw new Error(`Backend "${id}" not found in data group "${this.groupId}"`);
+    }
+
+    if (paused) {
+      if (this.pausedBackendIds.has(id)) return;
+      this.pausedBackendIds.add(id);
+      await this.savePausedBackends();
+
+      const backend = this.dataBackends.get(id);
+      if (backend) {
+        this.syncEngine.pausePair(backend.pairId);
+        this.dataBackends.delete(id);
+        this.pausedDataBackends.set(id, backend);
+        this.backendStates.set(id, { backendId: id });
+      }
+      log.log(`[AppDataGroup:${this.groupId}] backend "${id}" paused on this device`);
+      return;
+    }
+
+    if (!this.pausedBackendIds.has(id)) return;
+    this.pausedBackendIds.delete(id);
+    await this.savePausedBackends();
+
+    const backend = this.pausedDataBackends.get(id);
+    if (backend) {
+      this.pausedDataBackends.delete(id);
+      this.dataBackends.set(id, backend);
+      this.syncEngine.resumePair(backend.pairId);
+      this.backendStates.set(id, { backendId: id, pairId: backend.pairId });
+      // 恢复即对账：引擎暂停时清了快照，这一轮把暂停期间的差异整个比一遍。
+      try {
+        await this.syncEngine.sync(backend.pairId);
+      } catch (err) {
+        log.warn(`[AppDataGroup:${this.groupId}] resume sync for "${id}" failed:`, err);
+      }
+      this.syncEngine.watch(backend.pairId);
+      log.log(`[AppDataGroup:${this.groupId}] backend "${id}" resumed, full reconcile done`);
+      return;
+    }
+
+    // 本机启动时它就是暂停的 → 从没建过 pair，现在按声明重新接一次。
+    const desc = declared ?? this._backends.find((b) => b.id === id);
+    if (desc) await this.connectOneDataBackend(desc);
+  }
+
+  /**
+   * 只连一个数据后端（不含描述符落盘/回刷引导副本），
+   * 供「暂停恢复时本机还没有 pair」的场景使用。
+   */
+  private async connectOneDataBackend(desc: AppDataBackendDescriptor): Promise<void> {
+    let instance: any;
+    try {
+      const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+      instance = await withTimeout(
+        createBackend({ type: desc.type, options: runtimeOptions }),
+        REPLICA_SETUP_TIMEOUT_MS,
+        `数据组后端 ${desc.id} 创建实例`,
+      );
+      const owned = await this.checkBackendOwnership(
+        instance, desc.id, undefined, undefined, desc.accessMode === 'ro',
+      );
+      if (owned === 'conflict') {
+        try { await instance.dispose?.(); } catch { /* best effort */ }
+        return;
+      }
+      const localSyncable = this.localSyncable
+        ?? backendToSyncableFS(this.localFS, `local(${this.groupId})`);
+      const syncable = backendToSyncableFS(instance, `${desc.type}(${desc.id})`);
+      const pair = this.addDataPair(desc, instance, localSyncable, syncable);
+      this.dataBackends.set(desc.id, { instance, syncable, pairId: pair.pairId, desc });
+      this.backendStates.set(desc.id, {
+        backendId: desc.id,
+        pairId: pair.pairId,
+        ...(desc.credentialMode === 'config'
+          ? { credentialFingerprint: accountFingerprint(desc.type, runtimeOptions) }
+          : {}),
+      });
+      this.trackSyncErrors(desc.id, pair.pairId);
+      try {
+        await this.syncEngine.sync(pair.pairId);
+      } catch (err) {
+        log.warn(`[AppDataGroup:${this.groupId}] resume initial sync failed for ${desc.id}:`, err);
+      }
+      this.syncEngine.watch(pair.pairId);
+      log.log(`[AppDataGroup:${this.groupId}] backend ${desc.id} reconnected after resume, pair=${pair.pairId}`);
+    } catch (err: any) {
+      try { await instance?.dispose?.(); } catch { /* best effort */ }
+      const message = err instanceof Error ? err.message : String(err);
+      this.backendStates.set(desc.id, {
+        backendId: desc.id,
+        error: { message, timestamp: Date.now() },
+      });
+      log.error(`[AppDataGroup:${this.groupId}] failed to reconnect ${desc.id} after resume:`, err);
+    }
   }
 
   async dispose(): Promise<void> {
@@ -7292,6 +7672,12 @@ class AppDataGroupImpl implements AppDataGroup {
       }
     }
     this.dataBackends.clear();
+    for (const [_id, backend] of this.pausedDataBackends) {
+      if (backend.instance?.dispose) {
+        await backend.instance.dispose();
+      }
+    }
+    this.pausedDataBackends.clear();
   }
 }
 
