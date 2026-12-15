@@ -249,6 +249,21 @@ export interface ConfigRepoOptions {
   dataLocalLayout?: 'path' | 'storefs' | 'auto';
 
   /**
+   * 启动时是否巡检本地主库里的历史泄漏（`.keep` 占位 / `.mtime` sidecar）。
+   *
+   * 缺省（不传）按本地主存储的实际类型判断：path-keyed 副本库
+   * （`IndexedDBPath`）两者都不写，跳过；老布局（`IndexedDB` / `Folder`）
+   * 照扫一遍兜底。传 `true` 强制扫（含 path 库），传 `false` 一律不扫。
+   *
+   * 这两类文件是后端内部元数据（Gitee / RemoteStorage 自己的空目录占位与
+   * mtime sidecar），同步引擎两侧都跳过，所以一旦漏进本地库只能本地清；
+   * 但 path-keyed 库 3,000 个 key 实测命中 0 条，巡检成本远大于收益。
+   * 需要时仍可手工调用 `ConfigRepo.purgeKeepFiles()` /
+   * `purgeMtimeSidecars()` 或 `DataSyncGroup` 上的同名方法。
+   */
+  scanLocalPlaceholders?: boolean;
+
+  /**
    * Directory for the local primary backend on Node.js (used when IndexedDB is
    * unavailable). Only applies on Node.js; ignored in browsers. Defaults to
    * `$ZEN_FS_CONFIG_HOME` (or `~/.zen-fs-config`) when omitted.

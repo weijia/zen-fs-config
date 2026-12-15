@@ -107,6 +107,7 @@ function describeConflict(result: {
 }
 import { purgeMtimeSidecars, isMtimeSidecar, type PurgeMtimeOptions, type MtimePurgeResult } from './mtime-cleanup';
 import { purgeKeepFiles, type PurgeKeepOptions, type KeepPurgeResult } from './keep-cleanup';
+import { decidePlaceholderScan } from './local-placeholder-scan';
 import { migrateVersionSidecars, type VersionMigrationResult } from './version-migration';
 import {
   META_DIR,
@@ -537,6 +538,12 @@ export class ConfigRepo implements IConfigRepo {
    * `'auto'`：组里有远端后端就换 path-keyed 库，零后端的组保持老布局。
    */
   dataLocalLayout: 'path' | 'storefs' | 'auto' = 'auto';
+  /**
+   * 是否在启动时巡检本地主库的历史泄漏（`.keep` / `.mtime`）。
+   * 缺省（`undefined`）按本地库类型自动判断：path-keyed 副本库不扫，老布局照扫。
+   * 见 `CreateConfigRepoOptions.scanLocalPlaceholders`。
+   */
+  scanLocalPlaceholders: boolean | undefined = undefined;
   private fullFS: SyncableFS;
   private serializer: PathAwareSerializer;
   private syncEngine: ZenFSSync;
@@ -6496,6 +6503,9 @@ class AppDataGroupImpl implements AppDataGroup {
           ? ('path' as const)
           : ('storefs' as const)
         : this.parent.dataLocalLayout;
+    // 本地主存储实际 backend 类型（`IndexedDBPath` / `IndexedDB` / `Folder` …）：
+    // 决定要不要跑历史残留巡检（path-keyed 库从不写 `.keep` / `.mtime`）。
+    let localPrimaryTypeName = '';
     try {
       const localPrimary = await resolveLocalPrimary(this.appId, 'data', {
         groupId: this.groupId,
@@ -6504,6 +6514,7 @@ class AppDataGroupImpl implements AppDataGroup {
           ? {}
           : { idbStoreName: storeName }),
       });
+      localPrimaryTypeName = localPrimary.type;
       this.localFS = await createBackend(localPrimary);
     } catch (err) {
       if (isLocalStorageUnavailableError(err)) {
@@ -6524,31 +6535,42 @@ class AppDataGroupImpl implements AppDataGroup {
       throw wrapped;
     }
 
-    // Purge leaked .mtime sidecars from this group's local store (they are
-    // skipped by sync, so they would otherwise stay there forever).
-    try {
-      const purged = await purgeMtimeSidecars(this.localFS);
-      if (purged.removed.length > 0) {
-        log.warn(
-          `[AppDataGroup:${this.groupId}] purged ${purged.removed.length} leaked .mtime sidecar(s):`,
-          purged.removed,
-        );
+    // 历史泄漏巡检（`.mtime` sidecar / `.keep` 占位）：只有**可能残留**的本地
+    // 布局才跑。path-keyed 副本库（IndexedDBPath）从不写这两类文件（实测数据组
+    // path 库 3,000 key 里各 0 条），全树扫一遍等于每次刷新白花几千次
+    // readdir + stat。需要兜底时用 `scanLocalPlaceholders: true` 或公开的
+    // `purgeKeepFiles()` / `purgeMtimeSidecars()`。
+    const scanPlaceholders = decidePlaceholderScan({
+      primaryType: localPrimaryTypeName,
+      scan: this.parent.scanLocalPlaceholders,
+    });
+
+    if (scanPlaceholders.mtime) {
+      try {
+        const purged = await purgeMtimeSidecars(this.localFS);
+        if (purged.removed.length > 0) {
+          log.warn(
+            `[AppDataGroup:${this.groupId}] purged ${purged.removed.length} leaked .mtime sidecar(s):`,
+            purged.removed,
+          );
+        }
+      } catch (err: any) {
+        log.warn(`[AppDataGroup:${this.groupId}] .mtime purge failed:`, err?.message ?? err);
       }
-    } catch (err: any) {
-      log.warn(`[AppDataGroup:${this.groupId}] .mtime purge failed:`, err?.message ?? err);
     }
 
-    // Purge leaked `.keep` placeholders from this group's local store too.
-    try {
-      const purgedKeep = await purgeKeepFiles(this.localFS);
-      if (purgedKeep.removed.length > 0) {
-        log.warn(
-          `[AppDataGroup:${this.groupId}] purged ${purgedKeep.removed.length} leaked .keep placeholder(s):`,
-          purgedKeep.removed,
-        );
+    if (scanPlaceholders.keep) {
+      try {
+        const purgedKeep = await purgeKeepFiles(this.localFS);
+        if (purgedKeep.removed.length > 0) {
+          log.warn(
+            `[AppDataGroup:${this.groupId}] purged ${purgedKeep.removed.length} leaked .keep placeholder(s):`,
+            purgedKeep.removed,
+          );
+        }
+      } catch (err: any) {
+        log.warn(`[AppDataGroup:${this.groupId}] .keep purge failed:`, err?.message ?? err);
       }
-    } catch (err: any) {
-      log.warn(`[AppDataGroup:${this.groupId}] .keep purge failed:`, err?.message ?? err);
     }
 
     this.localSyncable = backendToSyncableFS(this.localFS, `local(${this.groupId})`);
@@ -7738,7 +7760,16 @@ export async function createConfigRepo(
   // store. Sync ignores them, so they would otherwise linger forever and
   // warn on every walk. Local-only operation, safe to run on every start.
   // -------------------------------------------------------------------
-  if (options.purgeMtimeSidecars !== false) {
+  // path-keyed 本地副本库从不写 `.keep` / `.mtime`，巡检只会白花 IDB 请求；
+  // `scanLocalPlaceholders` 可以整体覆盖这个按布局的默认。
+  const configScanPlaceholders = decidePlaceholderScan({
+    primaryType: localPrimary.type,
+    scan: options.scanLocalPlaceholders,
+    mtime: options.purgeMtimeSidecars === false ? false : undefined,
+    keep: options.purgeKeepFiles === false ? false : undefined,
+  });
+
+  if (configScanPlaceholders.mtime) {
     try {
       const purged = await purgeMtimeSidecars(cachedFS);
       if (purged.removed.length > 0) {
@@ -7760,7 +7791,7 @@ export async function createConfigRepo(
   // store. Sync ignores them now, so they would otherwise linger forever.
   // `/.meta/backends/.keep` is protected. Local-only, safe every start.
   // -------------------------------------------------------------------
-  if (options.purgeKeepFiles !== false) {
+  if (configScanPlaceholders.keep) {
     try {
       const purged = await purgeKeepFiles(cachedFS);
       if (purged.removed.length > 0) {
@@ -7956,6 +7987,7 @@ export async function createConfigRepo(
   );
   repo.localPrimaryTypeName = localPrimary.type;
   repo.dataLocalLayout = options.dataLocalLayout ?? 'auto';
+  repo.scanLocalPlaceholders = options.scanLocalPlaceholders;
 
   // Hydrate the unified handle's display name from the descriptor.
   try {
