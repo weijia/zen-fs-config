@@ -944,6 +944,16 @@ export interface ConnectOptions {
    * 要的正是这个：迁移逐目录 stat，而 StoreFS 上每次 stat 都是写事务。
    */
   migrateVersionSidecars?: boolean;
+
+  /**
+   * 连接时是否巡检本地主库里的历史泄漏（`.keep` 占位 / `.mtime` sidecar）。
+   *
+   * 与 `ConfigRepoOptions.scanLocalPlaceholders` 同义，缺省按本地主存储类型
+   * 推断（path-keyed 库跳过、老布局照扫）。传 `false` 表示这次连接不扫：
+   * 巡检要整树 `readdir` + 每文件一次 `stat`，在 dir-struct 本地库上就是把
+   * 数千次 `get` 压进首屏窗口，而实测命中 0 条，默认值留给需要兜底的老布局。
+   */
+  scanLocalPlaceholders?: boolean;
 }
 
 /** `whenReplicasReady()` 的结果：哪些副本已可用、哪些被跳过、哪些失败。 */

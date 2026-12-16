@@ -18,6 +18,7 @@ import type {
 import { createConfigRepo } from './config-repo';
 import { createBackend } from './backend-registry';
 import { createLogger } from './logger';
+import { perfMark } from './perf-mark';
 import { readGroupDescriptor, readGroupDescriptorStrict, isNotFoundError } from './group-meta';
 import {
   isValidGroupInstanceId,
@@ -319,16 +320,20 @@ export async function connect(
       syncPollIntervalMs: options.syncPollIntervalMs,
       deferReplicaSetup,
       migrateVersionSidecars: options.migrateVersionSidecars,
+      scanLocalPlaceholders: options.scanLocalPlaceholders,
     });
+    perfMark('zb:boot:cfg-repo-done');
     // Recover any locally-cached data groups (persisted in the local primary
     // store). Never create a group here: connect() is not a create action, and
     // a descriptor that exists but fails to load must surface as an error
     // instead of being overwritten by an empty "default" group.
     const appDataGroups: AppDataGroup[] = [];
     const descriptors = await repo.listAppDataGroups();
+    perfMark('zb:boot:cfg-groups-listed');
     for (const d of descriptors) {
       try {
         appDataGroups.push(await repo.getAppDataGroup(d.id));
+        perfMark('zb:boot:cfg-group-loaded');
       } catch (err) {
         log(`connect: failed to load app data group "${d.id}":`, err);
       }

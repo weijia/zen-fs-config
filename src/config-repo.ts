@@ -56,6 +56,7 @@ import {
   summarizeError,
 } from './errors';
 import { createLogger } from '@richard432/localstorage-logger';
+import { perfMark } from './perf-mark';
 import {
   bindRemoteGroupIdentityDetailed,
   deriveGroupInstanceId,
@@ -7782,6 +7783,9 @@ export async function createConfigRepo(
   const phase = (name: string, extra?: string): void => {
     const ms = Math.round(nowMs() - connectStartedAt);
     log.log(`[connect-timing] ${name}: ${ms}ms${extra ? ` (${extra})` : ''}`);
+    // 同一份阶段同时打成 mark，外部探针（zip-browser 的 perf-probe）才能把
+    // 连接段这 2~3 秒拆到具体步骤，而不是只看总时长。
+    perfMark(`zb:boot:cfg-${name}`);
   };
   phase('start');
   // -------------------------------------------------------------------
@@ -7793,8 +7797,10 @@ export async function createConfigRepo(
     layout: options.localLayout,
   });
   log.log(`[createConfigRepo] Creating local primary (type: ${localPrimary.type})...`);
+  perfMark('zb:boot:cfg-local-resolved');
 
   const primaryInstance = await createBackend(localPrimary);
+  perfMark('zb:boot:cfg-local-mounted');
   phase('local-primary');
 
   const cachedFS = primaryInstance;
