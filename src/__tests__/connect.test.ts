@@ -14,11 +14,22 @@ import type { ConnectResult } from '../types';
 // under Node.js. We re-register the "IndexedDB" type to delegate to the
 // built-in InMemory backend so the full connect() flow can run in vitest.
 // ---------------------------------------------------------------------------
+const pathStoreNames: string[] = [];
 beforeAll(() => {
   registerBackend('IndexedDB', async (options) => {
     return createBackend({
       type: 'InMemory',
       options: { label: `mock-idb-${options.storeName ?? Date.now()}` },
+    });
+  });
+
+  // path-keyed 本地库同样是浏览器专属实现；测试里换成 InMemory，只记录
+  // 它被创建时请求的库名，用来断言 connect() 有没有把布局选项传下去。
+  registerBackend('IndexedDBPath', async (options) => {
+    pathStoreNames.push(String(options.storeName ?? ''));
+    return createBackend({
+      type: 'InMemory',
+      options: { label: `mock-idb-path-${options.storeName ?? Date.now()}` },
     });
   });
 
@@ -270,5 +281,35 @@ describe('connect() — unified entry point', () => {
 
     spy.mockRestore();
     await conn.repo!.dispose();
+  });
+
+  // -------------------------------------------------------------------------
+  // Case 13: `localLayout: 'path'` 必须传到 createConfigRepo()
+  //
+  // 配置组此前只能落在 StoreFS（inode 表）上：connect() 不转发 localLayout，
+  // 选项只存在于 ConfigRepoOptions，走 connect 的调用方根本选不到 path。
+  // path-keyed 库按路径存、每个操作一个事务，天然跨标签页一致。
+  // -------------------------------------------------------------------------
+  it('connect with localLayout:path opens the path-keyed local store', async () => {
+    const appId = 'test-conn-path-layout';
+    pathStoreNames.length = 0;
+    // 布局分支只在浏览器环境里生效（`isBrowserEnv()` 只看 indexedDB 是否定义），
+    // 这里提供一个占位对象，让 resolveLocalPrimary 走 IndexedDB(Path) 分支，
+    // 实际后端仍由上面注册的 mock 工厂提供（InMemory）。
+    const savedIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+    (globalThis as { indexedDB?: unknown }).indexedDB = {};
+
+    try {
+      const conn = await connect(appId, { nodeId: 'n1', localLayout: 'path' });
+      expect(pathStoreNames).toContain(`zen-fs-config-config-${appId}__path`);
+      expect((conn.repo as unknown as { localPrimaryTypeName?: string }).localPrimaryTypeName).toBe(
+        'IndexedDBPath',
+      );
+
+      await conn.repo!.dispose();
+    } finally {
+      if (savedIdb === undefined) delete (globalThis as { indexedDB?: unknown }).indexedDB;
+      else (globalThis as { indexedDB?: unknown }).indexedDB = savedIdb;
+    }
   });
 });

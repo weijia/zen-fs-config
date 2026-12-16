@@ -954,6 +954,17 @@ export interface ConnectOptions {
    * 数千次 `get` 压进首屏窗口，而实测命中 0 条，默认值留给需要兜底的老布局。
    */
   scanLocalPlaceholders?: boolean;
+
+  /**
+   * 浏览器里**配置组**本地主存储的布局：`'path'` 走 path-keyed 库
+   * （`IndexedDBPath`，路径即 key、无 inode 表），缺省 `'storefs'` 保持老布局。
+   *
+   * 与 `ConfigRepoOptions.localLayout` 同义；此前 connect() 不转发它，所以走
+   * connect 的调用方只能落 StoreFS。`'path'` 的新库首开为空，等于「这台设备
+   * 没有本地缓存」，由配置组的后端清单从远端重建 —— 只适用于远端有完整副本、
+   * 且调用方能接受重新配置后端的场景。
+   */
+  localLayout?: 'path' | 'storefs';
 }
 
 /** `whenReplicasReady()` 的结果：哪些副本已可用、哪些被跳过、哪些失败。 */

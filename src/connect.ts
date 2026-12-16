@@ -321,6 +321,7 @@ export async function connect(
       deferReplicaSetup,
       migrateVersionSidecars: options.migrateVersionSidecars,
       scanLocalPlaceholders: options.scanLocalPlaceholders,
+      localLayout: options.localLayout,
     });
     perfMark('zb:boot:cfg-repo-done');
     // Recover any locally-cached data groups (persisted in the local primary
