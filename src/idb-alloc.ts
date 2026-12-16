@@ -23,6 +23,7 @@
  */
 
 import { repairIndexedDBStore } from './idb-repair'
+import { enableReadOnlyReads } from './idb-readonly'
 
 /** 每次打开预占的号段长度（含 ino 与 data 槽，实际可用约 1.6 万个新节点）。 */
 export const INO_BLOCK = 0x8000
@@ -166,6 +167,9 @@ export function withAllocId(base: any): any {
       await attachAllocId(store, storeName, db)
       const zenfs: any = await import('@zenfs/core')
       const fs = new zenfs.StoreFS(store)
+      // 让 stat / readdir / read 走只读事务：@zenfs/dom 一律开 readwrite，
+      // 纯读也被排进写通道（首屏几千次读互相排队）。
+      enableReadOnlyReads(fs, store)
       if (!options?.disableAsyncCache) {
         // 与 `@zenfs/dom` 的 IndexedDB.create 同一个预热方式：逐 key get 一遍，
         // 把内容灌进 store 的缓存。`transaction()` 上没有 `preload()` 方法。
