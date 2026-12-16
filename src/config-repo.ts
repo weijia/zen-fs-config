@@ -3617,6 +3617,26 @@ export class ConfigRepo implements IConfigRepo {
     return result.options;
   }
 
+  /**
+   * 数据组的**只读**解析：描述符带合法 `secretRef` 且宿主注入了 provider 时才走库。
+   *
+   * 为什么不像配置组那样再看一个「组开关」：数据组目前还没有自己的 vault 提交点
+   * （阶段 1 的双写只落在配置组），所以 `secretRef` 的存在本身就是「这个描述符
+   * 声明了密钥在库里」的唯一证据；没有 ref 就不留任何回退痕迹，避免给每个数据
+   * 后端都刷一条 `not-migrated`。
+   */
+  private async resolveDataBackendOptionsForRead(
+    desc: Pick<AppDataBackendDescriptor, 'id' | 'type' | 'options'> & { secretRef?: unknown },
+  ): Promise<Record<string, unknown>> {
+    if (!this.secretStore) return desc.options;
+    if (desc.secretRef === undefined || desc.secretRef === null) return desc.options;
+    const result = await resolveSecretOptions({ ...this.secretDeps(), vaultKind: 'data' }, desc);
+    for (const resolution of result.resolutions) {
+      this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
+    }
+    return result.options;
+  }
+
   /** 双写密钥字段并返回带 `secretRef` 的 descriptor（未启用时原样返回）。 */
   private async dualWriteBackendDescriptor(desc: BackendDescriptor): Promise<BackendDescriptor> {
     if (!(await this.isSecretStoreActive())) return desc;
@@ -4273,7 +4293,7 @@ export class ConfigRepo implements IConfigRepo {
       let inst: any;
       try {
         inst = await withTimeout(
-          createBackend({ type: desc.type, options: desc.options }),
+          createBackend({ type: desc.type, options: await this.resolveConfigBackendOptions(desc) }),
           REPLICA_SETUP_TIMEOUT_MS,
           `配置组后端 ${desc.id} 创建实例`,
         );
@@ -4496,7 +4516,10 @@ export class ConfigRepo implements IConfigRepo {
     }
     let instance: any;
     try {
-      instance = await createBackend({ type: desc.type, options: desc.options });
+      instance = await createBackend({
+        type: desc.type,
+        options: await this.resolveConfigBackendOptions(desc),
+      });
     } catch (err) {
       return { mode, ok: false, reason: `创建后端失败：${(err as Error)?.message ?? String(err)}` };
     }
@@ -4848,6 +4871,15 @@ export class ConfigRepo implements IConfigRepo {
         `数据后端「${desc.id}」类型 ${desc.type} 不支持只读模式（accessMode=ro）`,
       );
     }
+    const base = await this.resolveAppDataBackendBaseOptions(desc);
+    // 账号来源解析完之后再过一层秘密存储：库里还没有 ref 时这里原样返回。
+    return this.resolveDataBackendOptionsForRead({ ...desc, options: base });
+  }
+
+  /** 账号来源解析（`credentialMode` / `accountBackendId`），不含秘密存储。 */
+  private async resolveAppDataBackendBaseOptions(
+    desc: AppDataBackendDescriptor,
+  ): Promise<Record<string, unknown>> {
     if (desc.credentialMode === 'config') {
       return this.resolveConfigAccountOptions(desc);
     }
@@ -4943,7 +4975,10 @@ export class ConfigRepo implements IConfigRepo {
     desc: Pick<AppDataBackendDescriptor, 'id' | 'type' | 'options'>,
     instance?: BackendInstance,
   ): Promise<GroupDescriptor | null> {
-    const own = instance ?? await createBackend({ type: desc.type, options: desc.options });
+    const own = instance ?? await createBackend({
+      type: desc.type,
+      options: await this.resolveDataBackendOptionsForRead(desc),
+    });
     try {
       return await withTimeout(
         readGroupDescriptorStrict(own as any),
@@ -5028,7 +5063,10 @@ export class ConfigRepo implements IConfigRepo {
       let instance: BackendInstance;
       try {
         instance = await withTimeout(
-          createBackend({ type: backend.type, options: backend.options }),
+          createBackend({
+            type: backend.type,
+            options: await this.resolveDataBackendOptionsForRead(backend),
+          }),
           REPLICA_SETUP_TIMEOUT_MS,
           `数据组后端 ${backend.id} 创建实例（归属探测）`,
         );
