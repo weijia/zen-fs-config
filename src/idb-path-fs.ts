@@ -31,9 +31,44 @@ export const FILE_MODE = S_IFREG | 0o644;
 /** 前缀区间的上界字符。`"/a/b/" + "\uffff"` 能覆盖所有以 `"/a/b/"` 开头的 key。 */
 const UPPER = '\uffff';
 
+/**
+ * 元数据键前缀。
+ *
+ * 选 `"\u0000"` 是因为它排在 `"/"`(0x2f) 之前：`readdir` 用的是
+ * `bound("/x/", "/x/\uffff")` 这样的前缀区间，永远扫不到这些键，
+ * 因此不需要改对象仓库结构（不升级 DB 版本），也不会污染目录列举。
+ */
+const META = '\u0000';
+const CHANGELOG_KEY = `${META}chg`;
+const AUX_PREFIX = `${META}aux:`;
+
+/** 变更日志默认最多保留多少条记录。超出后从最旧的丢，并把 `baseRev` 往前推。 */
+const DEFAULT_CHANGE_LOG_LIMIT = 4000;
+
 type Rec =
   | { t: 'f'; data: Uint8Array; mode: number; mtimeMs: number }
   | { t: 'd'; mode: number; mtimeMs: number };
+
+/**
+ * 变更日志记录。
+ *
+ * - `rev`：当前版本号，只在真正写数据时前进；`aux` 写入不动它。
+ * - `baseRev`：`rev > baseRev` 的变更都被完整保留；游标早于它的读者
+ *   说明掉队太久，只能退回全量扫描（`truncated: true`）。
+ * - `log`：`[rev, path]`，按 rev 升序；同一路径只保留最新一条。
+ */
+type ChangeLog = { t: 'c'; rev: number; baseRev: number; log: Array<[number, string]> };
+type AuxRec = { t: 'a'; value: any };
+
+/** 一次同步周期里，别人问「我上次看到 rev=N，之后变了什么」的答复。 */
+export interface LocalChangeDelta {
+  /** 库当前版本号。 */
+  rev: number;
+  /** 需要重新 stat 的路径（已去重，按发生顺序）。 */
+  paths: string[];
+  /** true 表示游标太旧、增量不完整，调用方应退回全量扫描。 */
+  truncated: boolean;
+}
 
 // ---------------------------------------------------------------------------
 // 基础工具
@@ -133,6 +168,39 @@ async function ensureRoot(db: any): Promise<void> {
   await txDone(tx);
 }
 
+/**
+ * 在「正在写数据」的同一个事务里登记变更。
+ *
+ * 必须在 `txDone(tx)` 之前调用，且只 await 本事务发出的请求 —— 这样才能拿到
+ * IndexedDB 的串行化保证：要么数据和 rev 一起落地，要么一起不落地。
+ */
+async function recordChanges(os: any, rawPaths: string[], limit: number): Promise<void> {
+  // 目录 key 以 "/" 结尾，日志里统一成不带尾斜杠的规范路径，消费方直接 stat。
+  const paths = rawPaths.map(p => (p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p));
+  if (paths.length === 0) return;
+  const rec = await reqP<ChangeLog | undefined>(os.get(CHANGELOG_KEY));
+  let rev = rec?.rev ?? 0;
+  let baseRev = rec?.baseRev ?? 0;
+
+  // 同一路径只留最新一条：热写一个文件不会把日志刷爆。
+  const byPath = new Map<string, number>();
+  for (const [r, p] of rec?.log ?? []) byPath.set(p, r);
+  for (const p of paths) {
+    rev += 1;
+    byPath.set(p, rev);
+  }
+
+  let log = Array.from(byPath.entries())
+    .map(([p, r]) => [r, p] as [number, string])
+    .sort((a, b) => a[0] - b[0]);
+  while (log.length > limit) {
+    const [droppedRev] = log.shift() as [number, string];
+    baseRev = droppedRev;
+  }
+
+  os.put({ t: 'c', rev, baseRev, log } satisfies ChangeLog, CHANGELOG_KEY);
+}
+
 // ---------------------------------------------------------------------------
 // IdbPathFS
 // ---------------------------------------------------------------------------
@@ -146,6 +214,7 @@ export class IdbPathFS implements BackendInstance {
   private _db: any = null;
   private _opening: Promise<any> | null = null;
   private _changeCb: (() => void) | null = null;
+  private _changeLogLimit = DEFAULT_CHANGE_LOG_LIMIT;
 
   constructor(name: string = 'zen-fs-path') {
     this.name = name;
@@ -282,6 +351,75 @@ export class IdbPathFS implements BackendInstance {
     }
   }
 
+  // -- 变更登记（给同步引擎用的增量信号）----------------------------------
+
+  /** 当前版本号。只在真正写数据时前进。 */
+  async getRev(): Promise<number> {
+    const db = await this.db();
+    const tx = db.transaction(PATH_STORE, 'readonly');
+    const rec = await reqP<ChangeLog | undefined>(tx.objectStore(PATH_STORE).get(CHANGELOG_KEY));
+    return rec?.rev ?? 0;
+  }
+
+  /**
+   * 「我上次看到 rev=N，之后改了哪些路径？」
+   *
+   * 调用方据此只对这些路径重新 stat，而不是把整棵树重扫一遍。
+   * 游标比 `baseRev` 还旧时返回 `truncated: true`，调用方应退回全量扫描。
+   */
+  async readChangesSince(rev: number): Promise<LocalChangeDelta> {
+    const db = await this.db();
+    const tx = db.transaction(PATH_STORE, 'readonly');
+    const rec = await reqP<ChangeLog | undefined>(tx.objectStore(PATH_STORE).get(CHANGELOG_KEY));
+    const current = rec?.rev ?? 0;
+    const wanted = Number.isFinite(rev) ? rev : 0;
+    if (wanted >= current) return { rev: current, paths: [], truncated: false };
+    const baseRev = rec?.baseRev ?? 0;
+    const paths = (rec?.log ?? []).filter(([r]) => r > wanted).map(([, p]) => p);
+    return { rev: current, paths, truncated: wanted < baseRev };
+  }
+
+  /** 调整变更日志上限（主要给测试与诊断用）。 */
+  async setChangeLogLimit(limit: number): Promise<void> {
+    const n = Math.max(1, Math.floor(Number(limit) || 1));
+    this._changeLogLimit = n;
+    const db = await this.db();
+    const tx = db.transaction(PATH_STORE, 'readwrite');
+    const os = tx.objectStore(PATH_STORE);
+    const rec = await reqP<ChangeLog | undefined>(os.get(CHANGELOG_KEY));
+    if (!rec) {
+      await txDone(tx);
+      return;
+    }
+    let baseRev = rec.baseRev;
+    const log = rec.log.slice();
+    while (log.length > n) {
+      const [droppedRev] = log.shift() as [number, string];
+      baseRev = droppedRev;
+    }
+    os.put({ t: 'c', rev: rec.rev, baseRev, log } satisfies ChangeLog, CHANGELOG_KEY);
+    await txDone(tx);
+  }
+
+  /**
+   * 读同步缓存（快照等）。
+   *
+   * 与数据同库但独立键空间：不参与 readdir，不推进 rev，不进变更日志。
+   */
+  async readAux<T = any>(key: string): Promise<T | null> {
+    const db = await this.db();
+    const tx = db.transaction(PATH_STORE, 'readonly');
+    const rec = await reqP<AuxRec | undefined>(tx.objectStore(PATH_STORE).get(AUX_PREFIX + key));
+    return rec && rec.t === 'a' ? (rec.value as T) : null;
+  }
+
+  async writeAux(key: string, value: any): Promise<void> {
+    const db = await this.db();
+    const tx = db.transaction(PATH_STORE, 'readwrite');
+    tx.objectStore(PATH_STORE).put({ t: 'a', value } satisfies AuxRec, AUX_PREFIX + key);
+    await txDone(tx);
+  }
+
   // -- 写 -----------------------------------------------------------------
 
   async writeFile(
@@ -301,6 +439,7 @@ export class IdbPathFS implements BackendInstance {
 
     for (const parent of parentsOf(path)) os.put(dirRec(mtimeMs), dirKeyOf(parent));
     os.put({ t: 'f', data: bytes, mode: FILE_MODE, mtimeMs }, fileKeyOf(path));
+    await recordChanges(os, [fileKeyOf(path)], this._changeLogLimit);
     await txDone(tx);
     this._notify();
   }
@@ -324,6 +463,7 @@ export class IdbPathFS implements BackendInstance {
     }
     const now = Date.now();
     for (const dir of chain) os.put(dirRec(now), dirKeyOf(dir));
+    await recordChanges(os, [dirKeyOf(target)], this._changeLogLimit);
     await txDone(tx);
     return { mode: DIR_MODE };
   }
@@ -336,6 +476,7 @@ export class IdbPathFS implements BackendInstance {
     const rec = await reqP<Rec | undefined>(os.get(key));
     if (rec && rec.t === 'f') {
       os.delete(key);
+      await recordChanges(os, [key], this._changeLogLimit);
       await txDone(tx);
       this._notify();
       return;
@@ -360,6 +501,7 @@ export class IdbPathFS implements BackendInstance {
     const keys = await reqP<string[]>(os.getAllKeys(childRange(target)));
     if (keys.some(k => k !== key)) throw err('ENOTEMPTY', `${path}: directory not empty`);
     os.delete(key);
+    await recordChanges(os, [key], this._changeLogLimit);
     await txDone(tx);
   }
 
@@ -381,6 +523,7 @@ export class IdbPathFS implements BackendInstance {
       for (const parent of parentsOf(to)) os.put(dirRec(now), dirKeyOf(parent));
       os.put({ ...file, mtimeMs: now }, fileKeyOf(to));
       os.delete(fileKeyOf(from));
+      await recordChanges(os, [fileKeyOf(from), fileKeyOf(to)], this._changeLogLimit);
       await txDone(tx);
       this._notify();
       return;
@@ -399,12 +542,15 @@ export class IdbPathFS implements BackendInstance {
     const values = await reqP<Rec[]>(os.getAll(range));
 
     for (const parent of parentsOf(to)) os.put(dirRec(now), dirKeyOf(parent));
+    const moved: string[] = [];
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i];
       const suffix = key.slice(fromPrefix.length);
       os.put(values[i], toPrefix + suffix);
       os.delete(key);
+      moved.push(key, toPrefix + suffix);
     }
+    await recordChanges(os, moved, this._changeLogLimit);
     await txDone(tx);
     this._notify();
   }

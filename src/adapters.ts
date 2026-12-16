@@ -110,6 +110,21 @@ export function backendToSyncableFS(backend: BackendInstance, name?: string): Sy
       (backend as any).createSnapshot(root, filter);
   }
 
+  // 透传增量快照需要的四个方法（本地按路径存的 IDB 后端才有）。
+  // 少了这一步，zen-fs-sync 会以为「不支持增量」，每轮仍旧全量 walk 一遍。
+  if (typeof (backend as any).getRev === 'function') {
+    (syncable as any).getRev = () => (backend as any).getRev();
+  }
+  if (typeof (backend as any).readChangesSince === 'function') {
+    (syncable as any).readChangesSince = (rev: number) => (backend as any).readChangesSince(rev);
+  }
+  if (typeof (backend as any).readAux === 'function') {
+    (syncable as any).readAux = (key: string) => (backend as any).readAux(key);
+  }
+  if (typeof (backend as any).writeAux === 'function') {
+    (syncable as any).writeAux = (key: string, value: unknown) => (backend as any).writeAux(key, value);
+  }
+
   // 透传 writeFileWithMtime（写入文件时保留指定 mtime，如 Gitee 的 sidecar 方式）
   if (typeof (backend as any).writeFileWithMtime === 'function') {
     (syncable as any).writeFileWithMtime = (path: string, data: string | Uint8Array, mtimeMs: number) =>

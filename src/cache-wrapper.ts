@@ -91,5 +91,13 @@ export function wrapWithCache(
       backend.createSnapshot(root, filter);
   }
 
+  // 透传增量快照用的四个方法（只有本地 path-keyed 后端才有）。
+  // 包装层吞掉它们，上层就会以为「不支持增量」，每轮退化成全量 walk。
+  for (const name of ['getRev', 'readChangesSince', 'readAux', 'writeAux'] as const) {
+    if (typeof backend[name] === 'function') {
+      (wrapped as any)[name] = (...args: any[]) => backend[name](...args);
+    }
+  }
+
   return wrapped;
 }

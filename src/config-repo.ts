@@ -2595,6 +2595,9 @@ export class ConfigRepo implements IConfigRepo {
             direction: SyncDirection.BiDirectional,
             conflictStrategy: 'source-wins' as any,
             pollIntervalMs,
+            // 本地侧快照缓存键（每个 pair 唯一）：本地库只由本程序写入，
+            // 用「rev + 变更日志」增量更新快照，避免每轮全量 walk 一遍。
+            snapshotKey: `cfg:${desc.id}`,
             // 墓碑未清理前排除被删路径：副本残留（含 `.keep` 占位）不会被当成
             // "远端新增"再拉回本地。
             filter: this.syncFilter,
@@ -3704,6 +3707,8 @@ export class ConfigRepo implements IConfigRepo {
       {
         direction: SyncDirection.BiDirectional,
         conflictStrategy: 'source-wins' as any,
+        // 本地侧快照缓存键（每个 pair 唯一），走「rev + 变更日志」增量快照。
+        snapshotKey: `cfg:${id}`,
         // 墓碑未清理前排除被删路径，避免副本残留复活到本地。
         filter: this.syncFilter,
         preSyncHook: async () => {
@@ -6757,6 +6762,8 @@ class AppDataGroupImpl implements AppDataGroup {
         direction: SyncDirection.OneWay,
         conflictStrategy: 'source-wins' as any,
         pollIntervalMs: this._pollIntervalMs,
+        // 本地侧（target）快照缓存键：增量快照，避免每轮全量 walk。
+        snapshotKey: `data:${desc.id}:ro`,
         filter: this.readOnlySyncFilter,
         // 只读对不跑墓碑写流程（既不确认、也不写远端墓碑）。
         preSyncHook: async () => {},
@@ -6772,6 +6779,8 @@ class AppDataGroupImpl implements AppDataGroup {
       direction: SyncDirection.BiDirectional,
       conflictStrategy: 'source-wins' as any,
       pollIntervalMs: this._pollIntervalMs,
+      // 本地侧（source）快照缓存键：增量快照，避免每轮全量 walk。
+      snapshotKey: `data:${desc.id}`,
       // 数据组里多是「整份重写」的登记表（drive-registry / 书签 / 平台清单）。
       // 某个客户端只认识自己那几条时会把整份文档按自己的视图重建再写回，
       // 它的文档是另一端的真子集、mtime 又更新 —— 按 source-wins 会把另一端

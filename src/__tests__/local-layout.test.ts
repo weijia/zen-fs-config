@@ -197,8 +197,11 @@ describe('createConfigRepo with localLayout: path', () => {
       };
     });
     expect(keys).toContain('/layout-app/hello.txt');
-    // 全是路径 key：没有数字 inode key，也没有 K+1 的数据槽
-    expect(keys.every((k) => k.startsWith('/'))).toBe(true);
+    // 全是路径 key：没有数字 inode key，也没有 K+1 的数据槽。
+    // `\u0000` 开头的是变更日志/同步缓存这类元数据键（排在 "/" 之前，
+    // 不会被 readdir 的前缀区间扫到），不属于数据 key。
+    const dataKeys = keys.filter((k) => !k.startsWith('\u0000'));
+    expect(dataKeys.every((k) => k.startsWith('/'))).toBe(true);
 
     await repo.dispose();
   });
