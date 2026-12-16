@@ -1,8 +1,8 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
 import { registerBackend, createBackend, type BackendInstance } from '../backend-registry';
-import { createConfigRepo } from '../config-repo';
+import { createConfigRepo, ConfigRepo } from '../config-repo';
 import { connect } from '../connect';
 import type { ConnectResult } from '../types';
 
@@ -238,5 +238,37 @@ describe('connect() — unified entry point', () => {
     expect(second.dataGroup).toBeDefined();
     await second.dataGroup!.dispose();
     await second.repo!.dispose();
+  });
+
+  // -------------------------------------------------------------------------
+  // Case 12: `migrateVersionSidecars: false` must keep the startup sweep off
+  // the connect path (it stats every directory, which on IndexedDB StoreFS is
+  // one write transaction each) and hand the work to the caller instead.
+  // -------------------------------------------------------------------------
+  it('connect with migrateVersionSidecars:false leaves the sweep to the caller', async () => {
+    const appId = 'test-conn-defer-migration';
+    const dir = path.join(os.tmpdir(), `zfct-defer-mig-${Date.now()}`);
+    const spy = vi.spyOn(ConfigRepo.prototype, 'migrateLegacyVersionSidecars');
+
+    const conn = await connect(appId, {
+      nodeId: 'n1',
+      folderPath: dir,
+      migrateVersionSidecars: false,
+    });
+    await conn.repo!.whenReplicasReady?.();
+    expect(spy).not.toHaveBeenCalled();
+
+    // 迁移本身没丢：调用方可以从 repo 拿游标，自己决定什么时候跑。
+    expect(typeof conn.repo!.createVersionMigrationCursor).toBe('function');
+    const cursor = conn.repo!.createVersionMigrationCursor!({
+      isDone: async () => true,
+      markDone: async () => {},
+    });
+    const step = await cursor.step(5);
+    expect(step.done).toBe(true);
+    expect(step.renamed).toEqual([]);
+
+    spy.mockRestore();
+    await conn.repo!.dispose();
   });
 });

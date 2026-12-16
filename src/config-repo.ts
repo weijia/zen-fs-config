@@ -108,7 +108,12 @@ function describeConflict(result: {
 import { purgeMtimeSidecars, isMtimeSidecar, type PurgeMtimeOptions, type MtimePurgeResult } from './mtime-cleanup';
 import { purgeKeepFiles, type PurgeKeepOptions, type KeepPurgeResult } from './keep-cleanup';
 import { decidePlaceholderScan } from './local-placeholder-scan';
-import { migrateVersionSidecars, type VersionMigrationResult } from './version-migration';
+import {
+  createVersionSidecarMigration,
+  type VersionMigrationCursor,
+  type VersionMigrationMarker,
+  type VersionMigrationResult,
+} from './version-migration';
 import {
   META_DIR,
   CONFIG_DIR,
@@ -1775,19 +1780,39 @@ export class ConfigRepo implements IConfigRepo {
   }
 
   /**
+   * Build a resumable legacy-sidecar migration over the local primary.
+   *
+   * Callers that must not block startup (the browser tier dashboard) get this
+   * cursor and drive `step(budget)` from idle time; walking every directory
+   * eagerly costs thousands of IDB transactions on the local backend.
+   */
+  createVersionMigrationCursor(marker?: VersionMigrationMarker): VersionMigrationCursor {
+    this.assertNotDisposed();
+    const replicas = [...this.replicaBackends.values()].map((r) => ({
+      unlink: (p: string) => r.syncable.unlink(p),
+    }));
+    return createVersionSidecarMigration(this.cachedFS, { replicas, marker });
+  }
+
+  /**
    * Migrate legacy `.x.version` sidecars (old dotfile naming) to the new
    * `<name>.version` naming. Renames local sidecars (preserving content/history)
    * and deletes the residual legacy copy from every replica backend so sync
    * does not pull it back. Best-effort: failures are logged, never thrown.
    *
-   * Runs once at startup (see createConfigRepo). Safe to call again.
+   * Runs the cursor to completion. Idle schedulers should call
+   * `createVersionMigrationCursor()` and step it instead.
    */
-  async migrateLegacyVersionSidecars(): Promise<VersionMigrationResult> {
-    this.assertNotDisposed();
-    const replicas = [...this.replicaBackends.values()].map((r) => ({
-      unlink: (p: string) => r.syncable.unlink(p),
-    }));
-    const result = await migrateVersionSidecars(this.cachedFS, { replicas });
+  async migrateLegacyVersionSidecars(marker?: VersionMigrationMarker): Promise<VersionMigrationResult> {
+    const cursor = this.createVersionMigrationCursor(marker);
+    let step = await cursor.step(Number.POSITIVE_INFINITY);
+    while (!step.done) step = await cursor.step(Number.POSITIVE_INFINITY);
+    const result: VersionMigrationResult = {
+      renamed: step.renamed,
+      deleted: step.deleted,
+      remoteDeleted: step.remoteDeleted,
+      failed: step.failed,
+    };
     if (result.renamed.length > 0) {
       log.log(
         `[ConfigRepo] migrated ${result.renamed.length} legacy version sidecar(s) to new naming`,
@@ -2410,7 +2435,13 @@ export class ConfigRepo implements IConfigRepo {
     primaryBackendId: string,
     pollIntervalMs?: number,
     prefetchedRemote?: ConfigRepoOptions['prefetchedRemote'],
-    opts?: { migrateVersionSidecars?: boolean },
+    opts?: {
+      migrateVersionSidecars?: boolean;
+      /** 本地持久化的「已迁移完」标记；有标记时不再遍历整棵树。 */
+      versionMigrationMarker?: VersionMigrationMarker;
+      /** 交给调用方的空闲调度器驱动；不传则在这里同步跑完（旧行为）。 */
+      scheduleVersionMigration?: (cursor: VersionMigrationCursor) => void;
+    },
   ): Promise<ReplicaSetupSummary> {
     if (this.replicaSetupPromise) return this.replicaSetupPromise;
 
@@ -2423,9 +2454,15 @@ export class ConfigRepo implements IConfigRepo {
       }
 
       // 旧版 `.x.version` 侧车迁移（只在 defer 模式下放到这里，先有副本才谈得上远端清理）。
+      // 浏览器传了空闲调度器时只交出 cursor，不在启动路径上走树。
       if (opts?.migrateVersionSidecars) {
         try {
-          await this.migrateLegacyVersionSidecars();
+          const cursor = this.createVersionMigrationCursor(opts.versionMigrationMarker);
+          if (opts.scheduleVersionMigration) {
+            opts.scheduleVersionMigration(cursor);
+          } else {
+            await this.migrateLegacyVersionSidecars(opts.versionMigrationMarker);
+          }
         } catch (err) {
           log.warn('[ConfigRepo] background version sidecar migration failed:', err);
         }
@@ -8018,7 +8055,11 @@ export async function createConfigRepo(
       LOCAL_IDB_BACKEND_ID,
       options.syncPollIntervalMs,
       options.prefetchedRemote,
-      { migrateVersionSidecars: options.migrateVersionSidecars !== false },
+      {
+        migrateVersionSidecars: options.migrateVersionSidecars !== false,
+        versionMigrationMarker: options.versionMigrationMarker,
+        scheduleVersionMigration: options.scheduleVersionMigration,
+      },
     );
     phase('return', 'replicas pending');
     return repo;
@@ -8033,9 +8074,13 @@ export async function createConfigRepo(
   // from both ends instead of being re-pulled by sync.
   if (options.migrateVersionSidecars !== false) {
     try {
-      const mig = await repo.migrateLegacyVersionSidecars();
-      if (mig.renamed.length === 0 && mig.deleted.length === 0 && mig.remoteDeleted.length === 0) {
-        log.log('[createConfigRepo] no legacy version sidecars to migrate');
+      if (options.scheduleVersionMigration) {
+        options.scheduleVersionMigration(repo.createVersionMigrationCursor(options.versionMigrationMarker));
+      } else {
+        const mig = await repo.migrateLegacyVersionSidecars(options.versionMigrationMarker);
+        if (mig.renamed.length === 0 && mig.deleted.length === 0 && mig.remoteDeleted.length === 0) {
+          log.log('[createConfigRepo] no legacy version sidecars to migrate');
+        }
       }
     } catch (err: any) {
       log.warn(`[createConfigRepo] version sidecar migration failed:`, err?.message ?? err);

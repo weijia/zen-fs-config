@@ -7,6 +7,7 @@
 import type { SyncResult, SyncPairStatus, ConflictStrategy } from 'zen-fs-sync';
 import type { MtimePurgeResult } from './mtime-cleanup';
 import type { KeepPurgeResult } from './keep-cleanup';
+import type { VersionMigrationCursor, VersionMigrationMarker } from './version-migration';
 
 // ---------------------------------------------------------------------------
 // Backend Topology
@@ -346,6 +347,23 @@ export interface ConfigRepoOptions {
    * Default: `true`. Pass `false` to skip the startup sweep.
    */
   migrateVersionSidecars?: boolean;
+
+  /**
+   * 「旧命名侧车已经整树扫完」的本地持久化标记。有标记时迁移直接返回，
+   * 一个目录都不读 —— 这是一次性改名，不是每次启动的全树扫描。
+   *
+   * 标记由调用方持有（浏览器用 localStorage），因为本地 primary 本身没有
+   * 适合放纯本地元数据的 KV。
+   */
+  versionMigrationMarker?: VersionMigrationMarker;
+
+  /**
+   * 把迁移交给调用方的空闲调度器驱动。提供了它就**不会**在启动路径上跑完，
+   * 调用方要自己反复 `cursor.step(budgetMs)` 直到 `done`。
+   *
+   * 浏览器首屏就靠这个：`view-done` 之后再在 requestIdleCallback 里分片走。
+   */
+  scheduleVersionMigration?: (cursor: VersionMigrationCursor) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +935,15 @@ export interface ConnectOptions {
    * 校验完成前不建任何 pair，因此不存在「建了又拆」的冲突窗口。
    */
   deferReplicaSetup?: boolean;
+
+  /**
+   * 连接时是否顺手跑旧命名 `.x.version` 侧车的整树迁移（默认 true）。
+   *
+   * 传 `false` 后 `connect()` 不碰这件事，改由调用方拿
+   * `repo.createVersionMigrationCursor(marker)` 自己分片推进 —— 浏览器首屏
+   * 要的正是这个：迁移逐目录 stat，而 StoreFS 上每次 stat 都是写事务。
+   */
+  migrateVersionSidecars?: boolean;
 }
 
 /** `whenReplicasReady()` 的结果：哪些副本已可用、哪些被跳过、哪些失败。 */
@@ -1291,6 +1318,15 @@ export interface IConfigRepo {
    * normal case, since type is carried by `.meta/group.json`'s `kind`.
    */
   getGroupType(): Promise<SyncGroupType | null>;
+
+  /**
+   * 建一个「旧命名 `.x.version` 侧车迁移」游标，由宿主自己分片推进。
+   *
+   * 连接时传了 `migrateVersionSidecars: false` 的宿主用它把迁移摊到空闲时间
+   * 上跑：`step(budgetMs)` 每次只做一个目录里的若干条目，预算到点让出。
+   * 迁移已完成（标记命中）时游标第一步就返回 `done: true`。
+   */
+  createVersionMigrationCursor?(marker?: VersionMigrationMarker): VersionMigrationCursor;
 
   /** Dispose: stop all sync, release cache FS and resources. */
   dispose(): Promise<void>;

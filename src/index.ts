@@ -190,8 +190,16 @@ export { purgeKeepFiles, isKeepFile } from './keep-cleanup';
 export type { PurgeKeepOptions, KeepPurgeResult } from './keep-cleanup';
 
 // Version sidecar migration (legacy `.x.version` → `<name>.version`)
-export { migrateVersionSidecars } from './version-migration';
-export type { MigrateLocalFS, MigrateReplicaFS, VersionMigrationOptions, VersionMigrationResult } from './version-migration';
+export { migrateVersionSidecars, createVersionSidecarMigration } from './version-migration';
+export type {
+  MigrateLocalFS,
+  MigrateReplicaFS,
+  VersionMigrationCursor,
+  VersionMigrationMarker,
+  VersionMigrationOptions,
+  VersionMigrationResult,
+  VersionMigrationStepResult,
+} from './version-migration';
 
 // Unified sync-group metadata layout (`.meta/`, `.config/`)
 export {

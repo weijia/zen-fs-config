@@ -318,6 +318,7 @@ export async function connect(
       onConflict: options.onConflict,
       syncPollIntervalMs: options.syncPollIntervalMs,
       deferReplicaSetup,
+      migrateVersionSidecars: options.migrateVersionSidecars,
     });
     // Recover any locally-cached data groups (persisted in the local primary
     // store). Never create a group here: connect() is not a create action, and
@@ -412,6 +413,7 @@ export async function connect(
           serializer: options.serializer,
           onConflict: options.onConflict,
           syncPollIntervalMs: options.syncPollIntervalMs,
+          migrateVersionSidecars: options.migrateVersionSidecars,
         }
       : {
           idbStoreName: options.idbStoreName,
@@ -421,6 +423,7 @@ export async function connect(
           serializer: options.serializer,
           onConflict: options.onConflict,
           syncPollIntervalMs: options.syncPollIntervalMs,
+          migrateVersionSidecars: options.migrateVersionSidecars,
         },
   );
 

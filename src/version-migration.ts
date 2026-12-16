@@ -52,6 +52,18 @@ export interface VersionMigrationOptions {
   dryRun?: boolean;
   /** Replica backends whose legacy sidecars should be deleted. */
   replicas?: MigrateReplicaFS[];
+  /**
+   * Persisted "this tree has already been scanned to the end" flag. When present
+   * and already set, `step()` finishes without reading a single directory — the
+   * migration is a one-off rename, not a per-startup full-tree walk.
+   */
+  marker?: VersionMigrationMarker;
+}
+
+export interface VersionMigrationMarker {
+  isDone(): Promise<boolean>;
+  /** Called only after a complete walk that produced no failures. */
+  markDone(): Promise<void>;
 }
 
 export interface VersionMigrationResult {
@@ -63,6 +75,16 @@ export interface VersionMigrationResult {
   remoteDeleted: string[];
   /** Paths that failed to migrate. */
   failed: string[];
+}
+
+export interface VersionMigrationStepResult extends VersionMigrationResult {
+  /** True once the whole tree has been walked (or skipped via the marker). */
+  done: boolean;
+}
+
+/** Resumable migration: call `step()` repeatedly, each call bounded by a budget. */
+export interface VersionMigrationCursor {
+  step(budgetMs?: number): Promise<VersionMigrationStepResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -137,14 +159,42 @@ async function resolveTarget(
  * Walk `fs` from `options.root` and migrate every legacy `.x.version` /
  * `.x.version.mtime` sidecar to the new `<name>.version` / `<name>.version.mtime`
  * naming. Best-effort: failures are collected in `failed`, never thrown.
+ *
+ * Convenience wrapper: runs the resumable cursor to completion in one go.
+ * Callers that must not block (browser boot) should drive
+ * `createVersionSidecarMigration().step(budget)` from idle time instead.
  */
 export async function migrateVersionSidecars(
   fs: MigrateLocalFS,
   options: VersionMigrationOptions = {},
 ): Promise<VersionMigrationResult> {
+  const cursor = createVersionSidecarMigration(fs, options);
+  let step = await cursor.step(Number.POSITIVE_INFINITY);
+  while (!step.done) step = await cursor.step(Number.POSITIVE_INFINITY);
+  return {
+    renamed: step.renamed,
+    deleted: step.deleted,
+    remoteDeleted: step.remoteDeleted,
+    failed: step.failed,
+  };
+}
+
+/**
+ * Build a resumable migration. Walking 3,000+ directories is far too expensive
+ * to do during startup (each `readdir`/`stat` is an IDB transaction on the
+ * local backend), so the work is chopped into `step(budgetMs)` slices.
+ *
+ * `step()` always processes at least one directory, so a zero budget makes
+ * progress instead of spinning.
+ */
+export function createVersionSidecarMigration(
+  fs: MigrateLocalFS,
+  options: VersionMigrationOptions = {},
+): VersionMigrationCursor {
   const root = options.root && options.root !== '' ? options.root : '/';
   const dryRun = options.dryRun ?? false;
   const replicas = options.replicas ?? [];
+  const marker = options.marker;
 
   const result: VersionMigrationResult = {
     renamed: [],
@@ -153,36 +203,77 @@ export async function migrateVersionSidecars(
     failed: [],
   };
   const stack: string[] = [root];
+  /** 正在处理的目录与它的条目游标：预算按「条目」切，一个目录可以跨多片。 */
+  let current: { dir: string; entries: string[]; index: number } | null = null;
+  let finished = false;
+  let markerChecked = false;
 
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
+  function snapshot(done: boolean): VersionMigrationStepResult {
+    return {
+      renamed: result.renamed,
+      deleted: result.deleted,
+      remoteDeleted: result.remoteDeleted,
+      failed: result.failed,
+      done,
+    };
+  }
 
+  async function openDir(dir: string): Promise<boolean> {
     let entries: string[];
     try {
       entries = await fs.readdir(dir);
     } catch {
-      continue; // directory gone / unreadable
+      return false; // directory gone / unreadable
     }
+    current = { dir, entries, index: 0 };
+    return true;
+  }
 
-    for (const entry of entries) {
+  /**
+   * 推进到下一个「目录条目」为止。返回 false 表示整棵树走完了。
+   * 以条目为粒度：一个目录里有几百个文件时，一步只处理其中几条，
+   * 空闲分片才真的守得住时间预算。
+   */
+  async function advanceOne(): Promise<boolean> {
+    for (;;) {
+      if (!current) {
+        const next = stack.pop();
+        if (next === undefined) return false;
+        await openDir(next);
+        continue;
+      }
+      if (current.index >= current.entries.length) {
+        current = null;
+        continue;
+      }
+      const { dir, entries } = current;
+      const entry = entries[current.index];
+      current.index += 1;
+      await handleEntry(dir, entry);
+      return true;
+    }
+  }
+
+  async function handleEntry(dir: string, entry: string): Promise<void> {
+    {
       const full = joinPath(dir, entry);
 
       let stat: { mode?: number };
       try {
         stat = await fs.stat(full);
       } catch {
-        continue;
+        return;
       }
       if (isDir(stat)) {
         stack.push(full);
-        continue;
+        return;
       }
 
       // Only legacy version sidecars start with '.' and end with .version/.version.mtime.
       const isLegacyVersion =
         entry.startsWith('.') &&
         (entry.endsWith('.version') || entry.endsWith('.version.mtime'));
-      if (!isLegacyVersion) continue;
+      if (!isLegacyVersion) return;
 
       // The legacy version path (strip the trailing .mtime if this is its sidecar).
       const legacyVerPath = entry.endsWith('.version.mtime')
@@ -190,7 +281,7 @@ export async function migrateVersionSidecars(
         : full;
 
       const target = await resolveTarget(fs, dir, entry);
-      if (target.action === 'skip') continue;
+      if (target.action === 'skip') return;
 
       const legacyMtimePath = `${legacyVerPath}.mtime`;
       const newMtimePath = target.newPath ? `${target.newPath}.mtime` : null;
@@ -198,7 +289,7 @@ export async function migrateVersionSidecars(
       if (dryRun) {
         if (target.action === 'rename') result.renamed.push(full);
         else result.deleted.push(full);
-        continue;
+        return;
       }
 
       // Local operation: rename (preserve content) or delete orphan.
@@ -243,7 +334,7 @@ export async function migrateVersionSidecars(
         }
       } catch (e: any) {
         result.failed.push(full);
-        continue;
+        return;
       }
 
       // Clean remote residual legacy paths (both ends), best-effort.
@@ -260,5 +351,43 @@ export async function migrateVersionSidecars(
     }
   }
 
-  return result;
+  async function step(budgetMs = Number.POSITIVE_INFINITY): Promise<VersionMigrationStepResult> {
+    if (finished) return snapshot(true);
+
+    if (!markerChecked) {
+      markerChecked = true;
+      if (marker && (await marker.isDone().catch(() => false))) {
+        finished = true;
+        return snapshot(true);
+      }
+    }
+
+    const budget = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : Number.POSITIVE_INFINITY;
+    const deadline = Number.isFinite(budget) ? Date.now() + budget : Number.POSITIVE_INFINITY;
+
+    // 至少推进一条（预算 0 也不空转），之后到点就交还控制权。
+    let moved = false;
+    for (;;) {
+      if (!moved || Date.now() < deadline) {
+        const more = await advanceOne();
+        if (!more) {
+          finished = true;
+          break;
+        }
+        moved = true;
+        continue;
+      }
+      break;
+    }
+
+    // Record the marker only for a complete, failure-free walk — a walk that
+    // errored somewhere must be retried on the next run.
+    if (finished && !dryRun && marker && result.failed.length === 0) {
+      await marker.markDone().catch(() => {});
+    }
+
+    return snapshot(finished);
+  }
+
+  return { step };
 }
