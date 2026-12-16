@@ -103,6 +103,12 @@ export interface BackendMetadata {
    */
   identityFields?: string[];
   /**
+   * 覆盖 `getSecretFields()` 的推导结果（默认 = `accountFields ∩ type==='password'`）。
+   * 只放**密钥**字段：token / password 这类「泄漏即失守」的值；
+   * `owner / repo / href / baseUrl / username` 属于身份字段，不进密钥库。
+   */
+  secretFields?: string[];
+  /**
    * Which data-flow modes this backend type supports as a DATA-sync replica.
    * `rw` (bidirectional) is always implied; list `ro` explicitly only when the
    * backend can be used as a pull-only mirror (i.e. it supports scoped read
@@ -226,6 +232,27 @@ export function listBackendMetadata(): BackendMetadata[] {
  */
 export function getAccountFields(type: string): string[] {
   return metadataRegistry.get(type)?.accountFields ?? [];
+}
+
+/**
+ * 该后端类型的**密钥**字段：会进 KeePass 库的那几个值。
+ *
+ * 默认推导 = `accountFields ∩ fields[type === 'password']`（例如 github 的 `token`、
+ * webdav 的 `password`），这样不需要给既有后端逐个补声明；需要更精确时可给
+ * `metadata.secretFields` 显式覆盖（也用于把某个 password 字段排除出去）。
+ *
+ * 注意：`owner / repo / href / baseUrl / username` 这类身份字段永远不算密钥 ——
+ * 它们在 descriptor 里必须保持明文，否则连库都打不开。
+ */
+export function getSecretFields(type: string): string[] {
+  const metadata = metadataRegistry.get(type);
+  if (!metadata) return [];
+  if (metadata.secretFields) return metadata.secretFields.slice();
+  const passwordKeys = new Set(
+    (metadata.fields ?? []).filter((f) => f.type === 'password').map((f) => f.key),
+  );
+  if (passwordKeys.size === 0) return [];
+  return (metadata.accountFields ?? []).filter((key) => passwordKeys.has(key));
 }
 
 /**

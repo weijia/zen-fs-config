@@ -8,6 +8,7 @@ import type { SyncResult, SyncPairStatus, ConflictStrategy } from 'zen-fs-sync';
 import type { MtimePurgeResult } from './mtime-cleanup';
 import type { KeepPurgeResult } from './keep-cleanup';
 import type { VersionMigrationCursor, VersionMigrationMarker } from './version-migration';
+import type { SecretFallbackState, SecretRef, SecretStore, SecretResolution } from './secret-store';
 
 // ---------------------------------------------------------------------------
 // Backend Topology
@@ -23,6 +24,14 @@ export interface BackendDescriptor {
   options: Record<string, unknown>;
   /** Human-readable description. */
   description?: string;
+  /**
+   * 秘密字段的 KDBX 引用（阶段 1：双写，明文仍保留）。
+   *
+   * 只有目标组开了 `features.secretStore` 且注入了 provider 时才会写入；
+   * 未启用组里读到它会被忽略（`unexpected-ref`），不会把整组拖入依赖。
+   * 见 `secret-store.ts` 与 agent-todo task-013。
+   */
+  secretRef?: SecretRef;
   /**
    * 本机暂停标记（运行时视图，不落进描述符文件）。
    * 见 `SyncGroupHandle.setBackendPaused`。
@@ -364,6 +373,22 @@ export interface ConfigRepoOptions {
    * 浏览器首屏就靠这个：`view-done` 之后再在 requestIdleCallback 里分片走。
    */
   scheduleVersionMigration?: (cursor: VersionMigrationCursor) => void;
+
+  /**
+   * 密钥库 provider（`zen-fs-secrets-keepass` 的 `KeepassSecretStore`）。
+   *
+   * **不传 = 整条 KDBX 路径不存在**（最外层开关，默认关闭）。传了也只是「具备能力」：
+   * 还要该组在本机 `.meta/group.json` 打开 `features.secretStore`、且后端描述符带
+   * `secretRef`，才会真正读写 KDBX。见 agent-todo task-013。
+   */
+  secretStore?: SecretStore;
+
+  /**
+   * 回退策略：
+   * - `allow`（缺省）：KDBX 读不到时退回明文，但必须产生 `secret:fallback` 事件与状态。
+   * - `strict`：任何回退都抛 `SecretFallbackError`，测试用它证明 KDBX 路径真的被走到。
+   */
+  secretFallback?: 'allow' | 'strict';
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +432,8 @@ export interface AppDataBackendDescriptor {
    */
   accessMode?: 'rw' | 'ro';
   description?: string;
+  /** 秘密字段的 KDBX 引用（阶段 1：双写，明文仍保留）。语义同 `BackendDescriptor.secretRef`。 */
+  secretRef?: SecretRef;
   /**
    * 本机暂停标记（运行时视图，**不落进** `.meta/backends/{id}.json`）。
    *
@@ -491,6 +518,11 @@ export interface BackendSyncState {
    * 是否在连接后变更过（见 `getAppDataGroupCredentialStaleness`）。
    */
   credentialFingerprint?: string;
+  /**
+   * 最近一次「凭据从 KDBX 回退到明文」的痕迹（常驻，聚合同一原因）。
+   * 见 `SecretFallbackState`；UI 据此渲染一条不会自己消失的提示。
+   */
+  secretFallback?: SecretFallbackState;
 }
 
 /**
@@ -559,6 +591,11 @@ export interface SyncGroupFeatures {
   configHost: boolean;
   /** Whether the product layer may read/write the group root directly. */
   appData: boolean;
+  /**
+   * 本机是否对该组启用 KDBX 秘密存储（写在本机 `.meta/group.json`，不参与同步）。
+   * 缺省 = 关闭；关闭时已有 `secretRef` 仍可读（S37：关开关不等于删数据）。
+   */
+  secretStore?: boolean;
 }
 
 /** Content of `.meta/group.json` — the unified group descriptor. */
@@ -965,6 +1002,14 @@ export interface ConnectOptions {
    * 且调用方能接受重新配置后端的场景。
    */
   localLayout?: 'path' | 'storefs';
+
+  /**
+   * 密钥库 provider，原样透传给 `createConfigRepo()`（见 `ConfigRepoOptions.secretStore`）。
+   * 不传 = 这个宿主不启用秘密存储，所有后端按改造前行为跑。
+   */
+  secretStore?: SecretStore;
+  /** 回退策略，原样透传（见 `ConfigRepoOptions.secretFallback`）。 */
+  secretFallback?: 'allow' | 'strict';
 }
 
 /** `whenReplicasReady()` 的结果：哪些副本已可用、哪些被跳过、哪些失败。 */
@@ -1212,6 +1257,21 @@ export interface IConfigRepo {
    * local store and remote data are untouched).
    */
   updateConfigSyncGroupDescriptor(patch: { name: string }): Promise<ConfigSyncGroupDescriptor>;
+
+  /**
+   * 本配置组秘密存储的开关（写本机 `.meta/group.json` 的
+   * `features.secretStore`）。宿主没注入 provider 时调用无副作用。
+   */
+  enableSecretStoreForGroup?(enabled?: boolean): Promise<void>;
+
+  /** 关闭本配置组的秘密存储（= `enableSecretStoreForGroup(false)`）。 */
+  disableSecretStoreForGroup?(): Promise<void>;
+
+  /**
+   * 最近一次密钥解析快照：每个被考察的字段一条，标明来源（`kdbx` / `inline`）
+   * 与回退原因，**不含凭据值**。
+   */
+  getSecretResolution?(): SecretResolution[];
 
   /**
    * Replace a backend's parameters while keeping its id.

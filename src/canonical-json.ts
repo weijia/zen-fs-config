@@ -34,11 +34,11 @@ import type {
 // Field orders (whitelist, fixed across devices)
 // ---------------------------------------------------------------------------
 
-const FEATURE_ORDER = ['tombstones', 'versions', 'conflicts', 'configHost', 'appData'] as const;
+const FEATURE_ORDER = ['tombstones', 'versions', 'conflicts', 'configHost', 'appData', 'secretStore'] as const;
 const GROUP_DESCRIPTOR_ORDER = ['schemaVersion', 'kind', 'id', 'instanceId', 'profile', 'name', 'features'] as const;
 const GROUP_ALIAS_ORDER = ['schemaVersion', 'kind', 'id', 'instanceId', 'appId'] as const;
 const APP_DATA_GROUP_ORDER = ['id', 'groupType', 'instanceId', 'name', 'features'] as const;
-const BACKEND_ORDER = ['id', 'groupId', 'type', 'options', 'accountBackendId', 'credentialMode', 'accessMode', 'description', 'createdAt'] as const;
+const BACKEND_ORDER = ['id', 'groupId', 'type', 'options', 'accountBackendId', 'credentialMode', 'accessMode', 'description', 'createdAt', 'secretRef'] as const;
 
 // ------------------------------------------------------------------------------------------------------------------------------------------
 // Helpers

@@ -158,6 +158,9 @@ import {
   serializeBackendDescriptor,
 } from './canonical-json';
 import { acquireSharedBackend, type SharedBackendHandle } from './backend-pool';
+import { dualWriteSecretOptions, resolveSecretOptions, type SecretResolveDeps, type VaultCommitOutcome } from './secret-resolve';
+import { vaultPaths, secretReasonFromError, type SecretFallbackState, type SecretResolution, type SecretStore } from './secret-store';
+import { writeVaultToTargets, type VaultFsTarget } from './vault-sync';
 import type {
   TombstoneType,
   VersionMeta,
@@ -597,6 +600,17 @@ export class ConfigRepo implements IConfigRepo {
   private replicaSetupSummary: ReplicaSetupSummary | null = null;
   /** 同步对事件订阅者，见 `onSyncEvent()`。 */
   private syncEventHandlers = new Set<(event: SyncGroupSyncEvent) => void>();
+  /** 密钥库 provider（宿主注入）。不注入 = 秘密存储整条链路不生效。 */
+  private secretStore?: SecretStore;
+  /** 回退策略：`strict` 下任何回退都抛 `SecretFallbackError`。默认 allow。 */
+  private secretFallbackMode: 'allow' | 'strict' = 'allow';
+  /**
+   * 本会话内 `features.secretStore` 的显式覆盖。`enableSecretStoreForGroup()`
+   * 写盘后立刻用它生效，不必等下一次重读 `.meta/group.json`。
+   */
+  private secretStoreFeatureOverride?: boolean;
+  /** 最近一次解析结果（只存来源与原因，绝不存值），见 `getSecretResolution()`。 */
+  private secretResolutions = new Map<string, SecretResolution>();
   private readonly primaryBackendId: string;
   private readonly cacheOptions?: CacheOptions;
   private readonly pollIntervalMs?: number;
@@ -635,6 +649,10 @@ export class ConfigRepo implements IConfigRepo {
     // 走到别的设备，一台机器暂停就等于全体暂停 —— 必须排除。
     META_LOCAL_DIR,
     `${META_LOCAL_DIR}/`,
+    // 密钥库（`.config/secrets.kdbx` + 清单 + blob）不走文件同步：它有自己的
+    // 提交点（manifest）与回读校验，按 mtime 搬会在对端写出半份库或陈旧副本。
+    // 跨副本一致性由 `commitVaultBytes()` 直推完成。见 vault-sync.ts。
+    ...vaultPaths('config').excludePrefixes,
   ];
   private readonly tombstoneExcludePrefixes: string[] = [...ConfigRepo.PERMANENT_SYNC_EXCLUSIONS];
   private readonly syncFilter: SyncFilter = { excludePrefixes: this.tombstoneExcludePrefixes };
@@ -733,6 +751,7 @@ export class ConfigRepo implements IConfigRepo {
     pollIntervalMs?: number,
     cacheOptions?: CacheOptions,
     profile?: string,
+    secret?: { store?: SecretStore; fallback?: 'allow' | 'strict' },
   ) {
     this.appId = appId;
     this.nodeId = nodeId;
@@ -746,6 +765,8 @@ export class ConfigRepo implements IConfigRepo {
     this.onConflictCallback = onConflict;
     this.pollIntervalMs = pollIntervalMs;
     this.cacheOptions = cacheOptions;
+    this.secretStore = secret?.store;
+    this.secretFallbackMode = secret?.fallback ?? 'allow';
 
     this.fullFS = backendToSyncableFS(cachedFS, primaryBackendId);
     // Deletes through the app-facing fs are tombstone-aware (files and dirs),
@@ -2547,7 +2568,7 @@ export class ConfigRepo implements IConfigRepo {
       try {
         // 共享池：admin 与各 app 的 repo 只要读的是同一条后端（type + 语义参数
         // 相同），就复用同一个实例 —— 树索引、内容缓存、commit 探测都只有一份。
-        const pending = acquireSharedBackend({ type: desc.type, options: desc.options });
+        const pending = acquireSharedBackend({ type: desc.type, options: await this.resolveConfigBackendOptions(desc) });
         try {
           handle = await withTimeout(pending, REPLICA_SETUP_TIMEOUT_MS, `副本 ${desc.id} 创建实例`);
         } catch (err) {
@@ -3015,6 +3036,7 @@ export class ConfigRepo implements IConfigRepo {
       options: entry.options,
     };
     if (entry.description !== undefined) desc.description = entry.description;
+    if (entry.secretRef) desc.secretRef = entry.secretRef;
     return desc;
   }
 
@@ -3026,6 +3048,7 @@ export class ConfigRepo implements IConfigRepo {
       options: desc.options,
     };
     if (desc.description !== undefined) entry.description = desc.description;
+    if (desc.secretRef) entry.secretRef = desc.secretRef;
     const inherited = createdAt ?? (desc as { createdAt?: number }).createdAt;
     if (inherited !== undefined) entry.createdAt = inherited;
     return entry;
@@ -3479,12 +3502,152 @@ export class ConfigRepo implements IConfigRepo {
   }
 
   /**
+   * 当前会话的秘密解析快照（每个被考察的字段一条）。
+   *
+   * 只含来源（`kdbx` / `inline`）与回退原因，**不含任何凭据值**；UI 用它解释
+   * 「这个后端的 token 现在到底从哪来」。见 `SecretResolution`。
+   */
+  getSecretResolution(): SecretResolution[] {
+    return Array.from(this.secretResolutions.values());
+  }
+
+  /**
+   * 打开/关闭本配置组的秘密存储（写本机 `.meta/group.json` 的
+   * `features.secretStore`，不参与内容同步之外的任何结构变更）。
+   *
+   * 默认关闭；关闭后再打开不会丢 KDBX 里已有条目（条目只在双写时追加）。
+   */
+  async enableSecretStoreForGroup(enabled = true): Promise<void> {
+    this.assertNotDisposed();
+    const identity = await this.ensureGroupIdentity();
+    const existing = await readGroupDescriptor(this.cachedFS).catch(() => null);
+    const name = existing?.name ?? this.name;
+    await writeGroupDescriptor(this.cachedFS, {
+      schemaVersion: 2,
+      kind: 'config',
+      id: CONFIG_GROUP_ID,
+      ...(identity.instanceId ? { instanceId: identity.instanceId } : {}),
+      profile: this.profile,
+      ...(name ? { name } : {}),
+      features: { ...(existing?.features ?? CONFIG_GROUP_FEATURES), secretStore: enabled },
+    });
+    this.secretStoreFeatureOverride = enabled;
+  }
+
+  /** 关掉本配置组的秘密存储（等价于 `enableSecretStoreForGroup(false)`）。 */
+  async disableSecretStoreForGroup(): Promise<void> {
+    await this.enableSecretStoreForGroup(false);
+  }
+
+  /** provider 已注入且本组开关打开才算启用；任何一项缺失都按「未启用」处理。 */
+  private async isSecretStoreActive(): Promise<boolean> {
+    if (!this.secretStore) return false;
+    if (this.secretStoreFeatureOverride !== undefined) return this.secretStoreFeatureOverride;
+    const descriptor = await readGroupDescriptor(this.cachedFS).catch(() => null);
+    return descriptor?.features?.secretStore === true;
+  }
+
+  private recordSecretFallback(record: {
+    backendId: string;
+    field: string;
+    reason: SecretFallbackState['reason'];
+    timestamp: number;
+  }): void {
+    this.secretResolutions.set(`${record.backendId}:${record.field}`, {
+      backendId: record.backendId,
+      field: record.field,
+      source: 'inline',
+      reason: record.reason,
+    });
+    const state = this.backendStates.get(record.backendId);
+    if (state) {
+      state.secretFallback = {
+        field: record.field,
+        reason: record.reason,
+        timestamp: record.timestamp,
+      };
+    }
+  }
+
+  /** 解析/双写共用的注入项（配置组）。 */
+  private secretDeps(): SecretResolveDeps {
+    return {
+      secretStore: this.secretStore,
+      vaultKind: 'config',
+      strict: this.secretFallbackMode === 'strict',
+      onFallback: (record) => this.recordSecretFallback(record),
+      commitVault: (bytes) => this.commitVaultBytes(bytes),
+    };
+  }
+
+  /**
+   * 把 vault 字节直推给本组每个可写副本（不经过同步对：vault 路径固定排除）。
+   *
+   * 本地主存储也算一个目标 —— 否则关掉所有副本时库里没有任何一份字节。
+   */
+  private async commitVaultBytes(bytes: Uint8Array): Promise<VaultCommitOutcome> {
+    const paths = vaultPaths('config');
+    const targets: VaultFsTarget[] = [{ id: this.primaryBackendId, fs: this.cachedFS as any }];
+    for (const [id, replica] of this.replicaBackends) {
+      targets.push({ id, fs: replica.instance as any, accessMode: 'rw' });
+    }
+    try {
+      const result = await writeVaultToTargets(targets, paths, bytes, { node: this.nodeId });
+      return {
+        committed: result.committed,
+        skipped: result.skipped,
+        stale: result.stale.map((s) => ({ id: s.id, code: s.code })),
+      };
+    } catch (err: any) {
+      log.warn('[ConfigRepo] vault 写入失败：', err?.message ?? err);
+      return {
+        committed: [],
+        stale: targets.map((t) => ({ id: t.id, code: 'blob-write-failed' })),
+      };
+    }
+  }
+
+  /** 解析一个配置组后端的密钥字段（未启用时原样返回 `desc.options`）。 */
+  private async resolveConfigBackendOptions(desc: BackendDescriptor): Promise<Record<string, unknown>> {
+    if (!(await this.isSecretStoreActive())) return desc.options;
+    const result = await resolveSecretOptions(this.secretDeps(), desc);
+    for (const resolution of result.resolutions) {
+      this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
+    }
+    return result.options;
+  }
+
+  /** 双写密钥字段并返回带 `secretRef` 的 descriptor（未启用时原样返回）。 */
+  private async dualWriteBackendDescriptor(desc: BackendDescriptor): Promise<BackendDescriptor> {
+    if (!(await this.isSecretStoreActive())) return desc;
+    try {
+      const { descriptor, resolutions } = await dualWriteSecretOptions(this.secretDeps(), desc);
+      // 双写成功后这些字段在库里有了副本：记进解析快照，UI 才能看到「来自库」。
+      for (const resolution of resolutions) {
+        this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
+      }
+      return descriptor;
+    } catch (err) {
+      // 库打不开 / 写不进去时绝不阻断描述符落盘：明文仍在，功能退化到「没启用」。
+      this.recordSecretFallback({
+        backendId: desc.id,
+        field: '*',
+        reason: secretReasonFromError(err),
+        timestamp: Date.now(),
+      });
+      log.warn(`[ConfigRepo] 秘密双写失败（${desc.id}）：`, (err as Error)?.message ?? err);
+      return desc;
+    }
+  }
+
+  /**
    * Write a single backend descriptor.
    *
    * 权威是清单：先提交清单（内容相同则一次写都不发），再刷新旧版影子文件
    * `.meta/backends/{id}.json` 供老客户端和同步链路过渡期使用。
    */
-  async writeBackendDescriptor(desc: BackendDescriptor): Promise<void> {
+  async writeBackendDescriptor(descInput: BackendDescriptor): Promise<void> {
+    const desc = await this.dualWriteBackendDescriptor(descInput);
     assertValidBackendId(desc.id);
     if (this.backendManifestEnabled) {
       const key = computeBackendKey({ type: desc.type, options: desc.options });
@@ -5834,6 +5997,8 @@ class AppDataGroupImpl implements AppDataGroup {
     // 与配置组一致：`.meta/local/` 只在本机成立，不参与内容同步。
     META_LOCAL_DIR,
     `${META_LOCAL_DIR}/`,
+    // 数据组密钥库同理（`.meta/secrets.kdbx` 等）：自管提交点，不随内容同步。
+    ...vaultPaths('data').excludePrefixes,
   ];
   private readonly tombstoneExcludePrefixes: string[] = [...AppDataGroupImpl.PERMANENT_SYNC_EXCLUSIONS];
   private readonly syncFilter: SyncFilter = { excludePrefixes: this.tombstoneExcludePrefixes };
@@ -8036,6 +8201,7 @@ export async function createConfigRepo(
     options.syncPollIntervalMs,
     cacheOptions,
     options.profile,
+    { store: options.secretStore, fallback: options.secretFallback },
   );
   repo.localPrimaryTypeName = localPrimary.type;
   repo.dataLocalLayout = options.dataLocalLayout ?? 'auto';

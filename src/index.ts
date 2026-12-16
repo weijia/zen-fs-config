@@ -102,7 +102,7 @@ export type {
 } from './api-v2';
 
 // Backend registry
-export { registerBackend, unregisterBackend, createBackend, hasBackend, listBackends, getBackendMetadata, listBackendMetadata, getAccountFields, mergeAccountFields, stripAccountFields, backendSupportsAccessMode, wrapZenFSFileSystem } from './backend-registry';
+export { registerBackend, unregisterBackend, createBackend, hasBackend, listBackends, getBackendMetadata, listBackendMetadata, getAccountFields, getSecretFields, mergeAccountFields, stripAccountFields, backendSupportsAccessMode, wrapZenFSFileSystem } from './backend-registry';
 
 // 内容寻址的后端身份 + 单写者提交的清单（见 BACKEND-KEY.zh-CN.md）。
 export {
@@ -224,6 +224,69 @@ export {
   VersionStore,
   ConflictStore,
 } from './group-meta';
+
+// 秘密存储（阶段 1：KDBX 跟组同步 · 双写 · 可回退）。见 agent-todo task-013。
+export {
+  SECRET_HASH_PATTERN,
+  SECRET_ENTRY_PREFIX,
+  SecretFallbackError,
+  backendIdFromEntryName,
+  hashSecretValue,
+  isSecretFallbackError,
+  parseSecretRef,
+  secretEntryName,
+  secretReasonFromError,
+  serializeSecretRef,
+  vaultKindOf,
+  vaultPaths,
+  InvalidSecretEntryNameError,
+} from './secret-store';
+export type {
+  SecretFallbackReason,
+  SecretFallbackState,
+  SecretPutResult,
+  SecretRef,
+  SecretRefField,
+  SecretResolution,
+  SecretSource,
+  SecretStore,
+  SecretStoreEntry,
+  SecretStoreErrorCode,
+  VaultPaths,
+} from './secret-store';
+export {
+  VAULT_MANIFEST_VERSION,
+  compareVaultRevision,
+  decodeVaultManifest,
+  encodeVaultManifest,
+  formatVaultRevision,
+  readLatestVaultManifest,
+  readVaultDigest,
+  readVaultFromTargets,
+  readVaultManifest,
+  vaultBlobPath,
+  writeVaultToTargets,
+} from './vault-sync';
+export type {
+  VaultFileSystem,
+  VaultFsTarget,
+  VaultManifest,
+  VaultReadOptions,
+  VaultReadResult,
+  VaultRevision,
+  VaultWriteErrorCode,
+  VaultWriteOptions,
+  VaultWriteResult,
+} from './vault-sync';
+export { dualWriteSecretOptions, resolveSecretOptions } from './secret-resolve';
+export type {
+  SecretDescriptorLike,
+  SecretDualWriteResult,
+  SecretFallbackRecord,
+  SecretResolveDeps,
+  SecretResolveResult,
+  VaultCommitOutcome,
+} from './secret-resolve';
 
 // All types
 export type {

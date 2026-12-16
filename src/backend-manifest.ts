@@ -23,6 +23,7 @@
  */
 
 import { applyBackendOps, computeBackendKey, parseBackendKey, stableStringify, type BackendKey, type BackendOp } from './backend-key';
+import { parseSecretRef, type SecretRef } from './secret-store';
 
 export const MANIFEST_PATH = '.meta/backends.manifest.json';
 export const MANIFEST_VERSION = 2;
@@ -80,6 +81,11 @@ export interface ManifestEntry {
   accessMode?: string;
   description?: string;
   createdAt?: number;
+  /**
+   * 密钥引用（`secretRef`）。清单是权威，字段必须随条目一起存/读，
+   * 否则重载或换设备后「这个后端的密钥存在库里哪一条」就丢了。
+   */
+  secretRef?: SecretRef;
 }
 
 export interface BackendManifest {
@@ -113,6 +119,7 @@ const ENTRY_ORDER = [
   'accessMode',
   'description',
   'createdAt',
+  'secretRef',
 ] as const;
 
 function compareKeys(a: string, b: string): number {
@@ -234,6 +241,12 @@ export function parseManifest(text: string): ParsedManifest {
     const legacyId = item['legacyId'];
     if (typeof legacyId === 'string' && isSafeLegacyId(legacyId)) entry.legacyId = legacyId;
     if (typeof item['createdAt'] === 'number') entry.createdAt = item['createdAt'];
+    // 引用只在形态合法时保留：坏 ref 当作「没有引用」，解析侧回落明文即可，
+    // 不能因为一条坏引用把整条后端条目隔离掉。
+    if (item['secretRef'] !== undefined) {
+      const ref = parseSecretRef(item['secretRef']);
+      if (ref) entry.secretRef = ref;
+    }
 
     const existing = byKey.get(derivedKey);
     if (!existing) {
@@ -392,6 +405,7 @@ export interface LegacyDescriptor {
   options?: Record<string, unknown>;
   description?: string;
   createdAt?: number;
+  secretRef?: SecretRef;
 }
 
 export interface MergeDescriptorResult {
@@ -439,6 +453,7 @@ export function mergeLegacyDescriptors(
     };
     if (desc.description) entry.description = desc.description;
     if (desc.createdAt !== undefined) entry.createdAt = desc.createdAt;
+    if (desc.secretRef) entry.secretRef = desc.secretRef;
     byKey.set(key, entry);
   }
 
@@ -480,6 +495,7 @@ export function projectLegacyFiles(manifest: BackendManifest, dir = '.meta/backe
     };
     if (entry.description) descriptor.description = entry.description;
     if (entry.createdAt !== undefined) descriptor.createdAt = entry.createdAt;
+    if (entry.secretRef) descriptor.secretRef = entry.secretRef;
     return { path: `${dir}/${id}.json`, id, descriptor };
   });
 }

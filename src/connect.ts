@@ -322,6 +322,8 @@ export async function connect(
       migrateVersionSidecars: options.migrateVersionSidecars,
       scanLocalPlaceholders: options.scanLocalPlaceholders,
       localLayout: options.localLayout,
+      secretStore: options.secretStore,
+      secretFallback: options.secretFallback,
     });
     perfMark('zb:boot:cfg-repo-done');
     // Recover any locally-cached data groups (persisted in the local primary
@@ -420,6 +422,8 @@ export async function connect(
           onConflict: options.onConflict,
           syncPollIntervalMs: options.syncPollIntervalMs,
           migrateVersionSidecars: options.migrateVersionSidecars,
+          secretStore: options.secretStore,
+          secretFallback: options.secretFallback,
         }
       : {
           idbStoreName: options.idbStoreName,
@@ -430,6 +434,8 @@ export async function connect(
           onConflict: options.onConflict,
           syncPollIntervalMs: options.syncPollIntervalMs,
           migrateVersionSidecars: options.migrateVersionSidecars,
+          secretStore: options.secretStore,
+          secretFallback: options.secretFallback,
         },
   );
 
