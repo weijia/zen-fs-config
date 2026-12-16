@@ -1,0 +1,88 @@
+/**
+ * 内存版 `SecretStore` 替身：用于解析/双写用例，不引 kdbx 依赖。
+ *
+ * 与真实 provider 的语义对齐的几点：
+ * - `putEntry` 会合并字段（真实 provider 也是整条覆盖写，未给出的字段视为删除）；
+ *   这里按「传入即权威」覆盖，和 provider 一致；
+ * - `exportBytes()` 只在有写入时返回字节，写完立刻变回 `null`（避免重复 fan-out）；
+ * - 可以按需抛指定错误码，模拟锁着 / 坏库 / 超时。
+ */
+
+import type { SecretStore, SecretStoreEntry, SecretPutResult } from '../../secret-store';
+
+export interface FakeSecretStore extends SecretStore {
+  /** 直接读原始字段表（断言用）。 */
+  raw(): Map<string, { fields: Record<string, string>; updatedAt: number }>;
+  /** 导出次数（断言幂等：没改就不该导出）。 */
+  exportCount(): number;
+}
+
+export interface FakeSecretStoreOptions {
+  entries?: Record<string, Record<string, string>>;
+  /** 每次 `getEntry` 抛这个错误码。 */
+  throwOnGet?: string;
+  /** 每次 `putEntry` 抛这个错误码。 */
+  throwOnPut?: string;
+  identity?: string;
+}
+
+export function createFakeSecretStore(options: FakeSecretStoreOptions = {}): FakeSecretStore {
+  const map = new Map<string, { fields: Record<string, string>; updatedAt: number }>();
+  let clock = 1000;
+  let dirty = false;
+  let exports = 0;
+
+  for (const [name, fields] of Object.entries(options.entries ?? {})) {
+    map.set(name, { fields: { ...fields }, updatedAt: (clock += 1) });
+  }
+
+  const fail = (code?: string) => {
+    if (!code) return;
+    const err = new Error(`fake secret store error: ${code}`);
+    (err as any).code = code;
+    throw err;
+  };
+
+  const store: FakeSecretStore = {
+    async getEntry(name: string): Promise<SecretStoreEntry | null> {
+      fail(options.throwOnGet);
+      const entry = map.get(name);
+      return entry ? { fields: { ...entry.fields }, updatedAt: entry.updatedAt } : null;
+    },
+    async putEntry(name: string, fields: Record<string, string>): Promise<SecretPutResult> {
+      fail(options.throwOnPut);
+      const existing = map.get(name);
+      const same = existing
+        && Object.keys(fields).every((key) => existing.fields[key] === fields[key])
+        && Object.keys(existing.fields).every((key) => fields[key] === existing.fields[key]);
+      clock += 1;
+      map.set(name, { fields: { ...fields }, updatedAt: clock });
+      if (!same) dirty = true;
+      return { updatedAt: clock, changed: !same };
+    },
+    async deleteEntry(name: string): Promise<void> {
+      map.delete(name);
+      dirty = true;
+    },
+    async listEntries(): Promise<string[]> {
+      return Array.from(map.keys());
+    },
+    async exportBytes(): Promise<Uint8Array | null> {
+      exports += 1;
+      if (!dirty) return null;
+      dirty = false;
+      return new TextEncoder().encode(JSON.stringify(Array.from(map.entries())));
+    },
+    identityFingerprint(): string {
+      return options.identity ?? 'fake-identity';
+    },
+    raw() {
+      return map;
+    },
+    exportCount() {
+      return exports;
+    },
+  };
+
+  return store;
+}
