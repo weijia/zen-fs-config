@@ -1322,6 +1322,63 @@ registerBackend('CustomStore', async (options) => {
 });
 ```
 
-## 15. License
+## 15. Secret Storage (Phase 1: Dual Write)
+
+Phase 1 does **not** move secrets into KDBX. It writes the same secret twice: plaintext stays in `options` and an identical copy goes into the group's vault, with `secretRef` recording a hash per field. **Plaintext is authoritative**; the vault is only "the same content, another copy". Deleting the KDBX degrades reads back to plaintext — it never breaks the config.
+
+### 15.1 Three switches, all off by default
+
+- No `secretStore` injected → the whole path is inert; resolution returns `options` unchanged.
+- Group-level `features.secretStore` in the group descriptor → whether this group participates.
+- Backend-level `secretRef` → whether this backend has "that copy" in the vault.
+
+With any layer off, behaviour is identical to a build without secret storage, so a single group can be rolled out first.
+
+### 15.2 Where the vault lives, and why it is out of sync pairs
+
+- config-sync group: `/.config/secrets.kdbx`
+- data-sync group: `/.meta/secrets.kdbx`
+
+The vault is **excluded from ordinary sync pairs**. The library reads and writes it directly and fans out to every writable replica of the group (the local primary counts as one target — otherwise a group with no replicas would hold no bytes at all), stamped with a manifest commit marker. Including it in a sync pair's snapshot comparison would make the KDBX race against itself as a "normal file".
+
+### 15.3 Write order
+
+1. write the plaintext secret field into the KDBX entry;
+2. `exportBytes()` obtains the new bytes;
+3. `commitVault()` — **only a successful commit writes `secretRef`**;
+4. on failure: no ref, record `vault-write-failed`, plaintext untouched.
+
+The order cannot be reversed. Writing the ref before the commit leaves the persisted state "ref points at a non-existent entry", which phase 1 forbids.
+
+### 15.4 Read: conditionally preferred, never unconditional
+
+Resolution hashes the plaintext value (FNV-1a) and compares it with the hash stored in `secretRef`:
+
+- equal → use the vault value (`source: 'kdbx'`);
+- mismatched / entry missing / vault unreadable → fall back to plaintext, always with a reason (`source: 'inline'`).
+
+The hash proves "same content", not "authority".
+
+### 15.5 Fallback reasons (mandatory, never silent)
+
+`vault-missing` / `vault-unreadable` / `vault-corrupt` / `vault-unsupported` / `vault-timeout` / `vault-digest-mismatch` / `vault-diverged` / `vault-revision-collision` / `vault-rollback-blocked` / `vault-write-failed` / `entry-missing` / `field-empty` / `field-invalid` / `hash-mismatch` / `vault-ahead` / `not-migrated` / `unexpected-ref`
+
+One `SecretFallbackRecord` (`backendId` / `field` / `reason` / `timestamp`) feeds three surfaces: sync events, `BackendSyncState.secretFallback`, and `getSecretResolution()`. Error messages carry backendId / entry / field / reason only — **never a value**.
+
+### 15.6 Strict mode
+
+`secretFallback: 'strict'` turns any fallback into a thrown `SecretFallbackError`, for tests and hosts that refuse silent degradation. Default is `allow`.
+
+### 15.7 Deliberately out of scope for phase 1
+
+- deleting plaintext;
+- entry-level merging (two backends writing one entry is phase 2);
+- adding the vault to sync pairs;
+- auto-overwriting on `vault-ahead` (currently recorded only);
+- KDF worker isolation (a timeout falls back as `vault-timeout`).
+
+The S01–S42 state matrix and the 42 cases of Appendix C live in `C:\codes\docs\agent-todo\tasks\2026\12\task-013\task.md`.
+
+## 16. License
 
 MIT

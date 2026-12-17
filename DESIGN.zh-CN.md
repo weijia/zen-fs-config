@@ -536,3 +536,60 @@ private async getSnapshot(fs: SyncableFS): Promise<Map<string, FileSnapshot> | n
 两级优化工作流程：
 1. **第一级**：`shouldSync()` 在远端轮询中 → 如果返回 false，完全跳过同步触发（省去 O(n) 快照构建）
 2. **第二级**：分离快照比较在同步中 → 如果两端都没变，跳过文件操作（省去 I/O）
+
+## 6. 秘密存储（阶段 1：双写）
+
+阶段 1 的目标不是「把明文搬进 KDBX」，而是**先把同一个秘密写两份**：读取时按 hash 有条件地优先用库里的那份，每一步都可回退、可留痕。**明文始终是权威**，库只是同内容的另一份副本 —— 删掉 KDBX 不会让配置失效，只会让读取退回明文。
+
+### 6.1 三层开关（默认全关，可单组灰度）
+
+- 不注入 `secretStore` → 整条链路不生效，解析原样返回 `options`；
+- 本机组级 `features.secretStore`（写在组描述符里）→ 这一组要不要启用；
+- 后端级 `secretRef` → 这个后端在库里有没有「那一份」。
+
+任何一层没开，行为与未引入秘密存储时完全一致。
+
+### 6.2 vault 放在哪、为什么不进同步对
+
+- 配置组：`/.config/secrets.kdbx`
+- 数据组：`/.meta/secrets.kdbx`
+
+vault **不进普通同步对**：它由库层直读直写，fan-out 到本组每个可写副本（本地主存储也算一个目标，否则关掉所有副本时库里一份字节都没有），并带 manifest 提交标记。同步对的快照比较里这条路径被固定排除 —— 否则会出现「KDBX 被当成普通文件来回覆盖」的竞争。
+
+### 6.3 写入顺序（双写）
+
+1. 明文密钥字段写入 KDBX 条目；
+2. `exportBytes()` 拿到新字节；
+3. `commitVault()` —— **只有提交成功才写 `secretRef`**；
+4. 提交失败：不写 ref，记 `vault-write-failed`，明文保持不动。
+
+顺序不能倒。先写 ref 再提交，会留下「ref 指向不存在的条目」的持久状态 —— 那是阶段 1 明确禁止的唯一形态。
+
+### 6.4 读取（有条件优先，不是无条件优先）
+
+解析时先算明文值的 FNV-1a hash，与 `secretRef` 里记录的 hash 比较：
+
+- 一致 → 用库里的值（`source: 'kdbx'`）；
+- 不一致 / 条目缺失 / 库打不开 → 一律回退明文，并带 reason（`source: 'inline'`）。
+
+hash 证明的是「同内容」，不是「权威」。它只能说明库里的这份与明文一致，不能说明库里那份可以覆盖明文。
+
+### 6.5 回退 reason（必须带，不许静默）
+
+`vault-missing` / `vault-unreadable` / `vault-corrupt` / `vault-unsupported` / `vault-timeout` / `vault-digest-mismatch` / `vault-diverged` / `vault-revision-collision` / `vault-rollback-blocked` / `vault-write-failed` / `entry-missing` / `field-empty` / `field-invalid` / `hash-mismatch` / `vault-ahead` / `not-migrated` / `unexpected-ref`
+
+一条 `SecretFallbackRecord`（`backendId` / `field` / `reason` / `timestamp`）同时供三处使用：同步事件、`BackendSyncState.secretFallback`、`getSecretResolution()`。异常消息里只出现 backendId / entry / field / reason，**永远不带值**。
+
+### 6.6 strict 模式
+
+`secretFallback: 'strict'` 下任何回退直接抛 `SecretFallbackError` —— 给测试和「不允许静默降级」的宿主用。默认 `allow`。
+
+### 6.7 阶段 2 边界（本轮刻意不做）
+
+- 不删明文；
+- 不做条目级合并（多个后端写同一 entry 的冲突留给阶段 2）；
+- 不把 KDBX 纳入同步对；
+- `vault-ahead`（库里比内存新）只记录、不自动覆盖；
+- 不做 KDF 的 worker 隔离（超时目前按 `vault-timeout` 回退）。
+
+状态矩阵（S01–S42）与 42 条用例（附录 C）见 `C:\codes\docs\agent-todo\tasks\2026\12\task-013\task.md` 附录 B / C。
