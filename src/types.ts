@@ -8,7 +8,13 @@ import type { SyncResult, SyncPairStatus, ConflictStrategy } from 'zen-fs-sync';
 import type { MtimePurgeResult } from './mtime-cleanup';
 import type { KeepPurgeResult } from './keep-cleanup';
 import type { VersionMigrationCursor, VersionMigrationMarker } from './version-migration';
-import type { SecretFallbackState, SecretRef, SecretStore, SecretResolution } from './secret-store';
+import type {
+  SecretFallbackReason,
+  SecretFallbackState,
+  SecretRef,
+  SecretStore,
+  SecretResolution,
+} from './secret-store';
 
 // ---------------------------------------------------------------------------
 // Backend Topology
@@ -546,20 +552,32 @@ export interface SyncGroupSyncEvent {
   /**
    * `sync:progress` 由未来的 zen-fs-sync 逐文件进度回调提供；当前上游没有，
    * 库不会伪造这个事件。
+   *
+   * `secret:fallback` 不属于任何同步对：它是「这次读取某段凭据回退到了明文」，
+   * 同一 `backendId + field + reason` 只在首次出现时发一次（不逐轮刷屏）。
    */
-  type: 'sync:start' | 'sync:progress' | 'sync:end' | 'sync:error' | 'conflict';
+  type: 'sync:start' | 'sync:progress' | 'sync:end' | 'sync:error' | 'conflict' | 'secret:fallback';
   /** 事件所属组的类型。 */
   groupKind: SyncGroupKind;
   /** 配置组固定为 `config`；数据组为其 groupId。 */
   groupId: string;
   /** 该同步对对应的后端 id（不含隐式本地主库）。 */
   backendId: string;
+  /** `secret:fallback` 固定为 `'secret-store'`（此事件不对应任何同步对）；其余事件为真实 pairId。 */
   pairId: string;
   timestamp: number;
   /** `sync:end` 时附带本轮结果。 */
   result?: SyncResult;
   /** `sync:error` 时的错误消息。 */
   error?: string;
+  /**
+   * `secret:fallback` 的详情：哪一段凭据回退了、为什么。**不含任何凭据值**。
+   */
+  secret?: {
+    field: string;
+    reason: SecretFallbackReason;
+    source: 'inline';
+  };
   /**
    * 逐文件进度。上游 `zen-fs-sync` 尚未提供，保留字段供后续透传。
    * 调用方不能假设它一定存在，也不能据此伪造百分比。

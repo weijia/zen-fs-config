@@ -611,6 +611,8 @@ export class ConfigRepo implements IConfigRepo {
   private secretStoreFeatureOverride?: boolean;
   /** 最近一次解析结果（只存来源与原因，绝不存值），见 `getSecretResolution()`。 */
   private secretResolutions = new Map<string, SecretResolution>();
+  /** `backendId:field` → 上次发过事件的 reason；用于合并重复回退，见 `recordSecretFallback()`。 */
+  private lastSecretFallback = new Map<string, SecretFallbackState['reason']>();
   private readonly primaryBackendId: string;
   private readonly cacheOptions?: CacheOptions;
   private readonly pollIntervalMs?: number;
@@ -3567,6 +3569,21 @@ export class ConfigRepo implements IConfigRepo {
         timestamp: record.timestamp,
       };
     }
+    // 同一 backendId + field + reason 只发一次 `secret:fallback`：
+    // 每轮读取都会回退，逐轮发事件会把订阅方刷满（计划里明确要求聚合）。
+    const dedupeKey = `${record.backendId}:${record.field}`;
+    if (this.lastSecretFallback.get(dedupeKey) === record.reason) return;
+    this.lastSecretFallback.set(dedupeKey, record.reason);
+    this.emitSyncEvent({
+      type: 'secret:fallback',
+      groupKind: 'config',
+      groupId: this.groupId,
+      backendId: record.backendId,
+      // 回退事件不对应任何同步对；固定值让订阅方可以按 pairId 排除掉它。
+      pairId: 'secret-store',
+      timestamp: record.timestamp,
+      secret: { field: record.field, reason: record.reason, source: 'inline' },
+    });
   }
 
   /** 解析/双写共用的注入项（配置组）。 */
