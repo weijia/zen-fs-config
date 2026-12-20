@@ -162,7 +162,7 @@ import {
   serializeBackendDescriptor,
 } from './canonical-json';
 import { acquireSharedBackend, type SharedBackendHandle } from './backend-pool';
-import { dualWriteSecretOptions, resolveSecretOptions, type SecretResolveDeps, type VaultCommitOutcome } from './secret-resolve';
+import { dualWriteSecretOptions, resolveSecretOptions, type SecretFallbackRecord, type SecretResolveDeps, type VaultCommitOutcome } from './secret-resolve';
 import { vaultPaths, secretReasonFromError, type SecretFallbackState, type SecretResolution, type SecretStore } from './secret-store';
 import { writeVaultToTargets, type VaultFsTarget } from './vault-sync';
 import type {
@@ -3617,6 +3617,80 @@ export class ConfigRepo implements IConfigRepo {
     await this.enableSecretStoreForGroup(false);
   }
 
+  /** 打开/关闭某个数据组本机的秘密存储（薄包装，开关落在该组自己的 `.meta/group.json`）。 */
+  async enableSecretStoreForAppDataGroup(groupId: string, enabled = true): Promise<void> {
+    this.assertNotDisposed();
+    const group = this.appDataGroups.get(groupId) ?? await this.getAppDataGroupOrThrow(groupId);
+    const target = group as AppDataGroupImpl;
+    if (typeof target.enableSecretStore !== 'function') {
+      throw new Error(`数据组「${groupId}」不支持秘密存储开关（版本不匹配）`);
+    }
+    await target.enableSecretStore(enabled);
+  }
+
+  /** provider 是否注入（组级开关另算）。数据组用它判断「这条路径是否可能存在」。 */
+  hasSecretStore(): boolean {
+    return this.secretStore !== undefined;
+  }
+
+  /**
+   * 数据组的解析/双写注入项。
+   *
+   * `commitVault` 由数据组自己提供 —— 只有它知道本组各个副本的句柄（`dataBackends`），
+   * 配置组那套 `commitVaultBytes()` 用的是配置组副本，不能复用。
+   */
+  dataSecretDeps(
+    groupId: string,
+    commitVault: (bytes: Uint8Array) => Promise<VaultCommitOutcome>,
+  ): SecretResolveDeps {
+    return {
+      secretStore: this.secretStore,
+      vaultKind: 'data',
+      strict: this.secretFallbackMode === 'strict',
+      onFallback: (record) => this.recordDataSecretFallback(groupId, record),
+      commitVault,
+    };
+  }
+
+  /**
+   * 记录一次数据组回退：诊断快照 + `secret:fallback` 事件（`groupKind: 'data'`）。
+   *
+   * 与配置组同规则：同一 `groupId + backendId + field` 同一 reason 只发一次事件。
+   * 数据组的 `BackendSyncState` 由组自己维护，这里不碰。
+   */
+  recordDataSecretFallback(groupId: string, record: SecretFallbackRecord): void {
+    this.secretResolutions.set(`${groupId}:${record.backendId}:${record.field}`, {
+      groupId,
+      backendId: record.backendId,
+      field: record.field,
+      source: 'inline',
+      reason: record.reason,
+    });
+    const dedupeKey = `data:${groupId}:${record.backendId}:${record.field}`;
+    if (this.lastSecretFallback.get(dedupeKey) === record.reason) return;
+    this.lastSecretFallback.set(dedupeKey, record.reason);
+    this.emitSyncEvent({
+      type: 'secret:fallback',
+      groupKind: 'data',
+      groupId,
+      backendId: record.backendId,
+      pairId: 'secret-store',
+      timestamp: record.timestamp,
+      secret: { field: record.field, reason: record.reason, source: 'inline' },
+    });
+  }
+
+  /** 把数据组的解析结果写进诊断快照（带 `groupId`，避免与配置组同 id 后端混淆）。 */
+  noteSecretResolutions(resolutions: SecretResolution[], groupId?: string): void {
+    for (const resolution of resolutions) {
+      const stamped = groupId && !resolution.groupId ? { ...resolution, groupId } : resolution;
+      this.secretResolutions.set(
+        `${stamped.groupId ?? ''}:${stamped.backendId}:${stamped.field}`,
+        stamped,
+      );
+    }
+  }
+
   /** provider 已注入且本组开关打开才算启用；任何一项缺失都按「未启用」处理。 */
   private async isSecretStoreActive(): Promise<boolean> {
     if (!this.secretStore) return false;
@@ -3720,14 +3794,41 @@ export class ConfigRepo implements IConfigRepo {
    */
   private async resolveDataBackendOptionsForRead(
     desc: Pick<AppDataBackendDescriptor, 'id' | 'type' | 'options'> & { secretRef?: unknown },
+    groupId?: string,
+    stateSink?: (record: SecretFallbackRecord) => void,
   ): Promise<Record<string, unknown>> {
     if (!this.secretStore) return desc.options;
     if (desc.secretRef === undefined || desc.secretRef === null) return desc.options;
-    const result = await resolveSecretOptions({ ...this.secretDeps(), vaultKind: 'data' }, desc);
-    for (const resolution of result.resolutions) {
-      this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
-    }
+    const deps: SecretResolveDeps = {
+      ...this.secretDeps(),
+      vaultKind: 'data',
+      // 读侧的组归属只有调用方知道：没有 groupId（归属探测）就记到 `unknown`，
+      // 也不能走配置组的 `recordSecretFallback()`（那会发 `groupKind: 'config'`）。
+      onFallback: (record) => {
+        this.recordDataSecretFallback(groupId ?? 'unknown', record);
+        stateSink?.(record);
+      },
+    };
+    const result = await resolveSecretOptions(deps, desc);
+    this.noteSecretResolutions(result.resolutions, groupId);
     return result.options;
+  }
+
+  /**
+   * 数据组后端解析（内部入口）：带组归属与组状态出口，供 `AppDataGroupImpl` 使用。
+   */
+  async resolveAppDataBackendOptionsForGroup(
+    desc: AppDataBackendDescriptor,
+    groupId: string,
+    stateSink?: (record: SecretFallbackRecord) => void,
+  ): Promise<Record<string, unknown>> {
+    if (desc.accessMode === 'ro' && !backendSupportsAccessMode(desc.type, 'ro')) {
+      throw new Error(
+        `数据后端「${desc.id}」类型 ${desc.type} 不支持只读模式（accessMode=ro）`,
+      );
+    }
+    const base = await this.resolveAppDataBackendBaseOptions(desc);
+    return this.resolveDataBackendOptionsForRead({ ...desc, options: base }, groupId, stateSink);
   }
 
   /** 双写密钥字段并返回带 `secretRef` 的 descriptor（未启用时原样返回）。 */
@@ -4957,7 +5058,10 @@ export class ConfigRepo implements IConfigRepo {
    * - `credentialMode: 'inline'` (default) → legacy behavior: options are used
    *   as-is; an optional `accountBackendId` still merges MISSING account fields.
    */
-  async resolveAppDataBackendOptions(desc: AppDataBackendDescriptor): Promise<Record<string, unknown>> {
+  async resolveAppDataBackendOptions(
+    desc: AppDataBackendDescriptor,
+    groupId?: string,
+  ): Promise<Record<string, unknown>> {
     if (desc.accessMode === 'ro' && !backendSupportsAccessMode(desc.type, 'ro')) {
       throw new Error(
         `数据后端「${desc.id}」类型 ${desc.type} 不支持只读模式（accessMode=ro）`,
@@ -4965,7 +5069,7 @@ export class ConfigRepo implements IConfigRepo {
     }
     const base = await this.resolveAppDataBackendBaseOptions(desc);
     // 账号来源解析完之后再过一层秘密存储：库里还没有 ref 时这里原样返回。
-    return this.resolveDataBackendOptionsForRead({ ...desc, options: base });
+    return this.resolveDataBackendOptionsForRead({ ...desc, options: base }, groupId);
   }
 
   /** 账号来源解析（`credentialMode` / `accountBackendId`），不含秘密存储。 */
@@ -5217,7 +5321,7 @@ export class ConfigRepo implements IConfigRepo {
       assertValidBackendId(backendId);
       const declared = { ...prepared, id: backendId };
       declaredBackends.push(declared);
-      const runtimeOptions = await this.resolveAppDataBackendOptions(declared);
+      const runtimeOptions = await this.resolveAppDataBackendOptions(declared, id);
       resolvedBackends.push({ ...declared, options: runtimeOptions });
     }
 
@@ -5424,7 +5528,7 @@ export class ConfigRepo implements IConfigRepo {
       else base.accessMode = meta.accessMode;
     }
     const candidate = this.prepareAppDataBackendDescriptor(base);
-    const mergedOptions = await this.resolveAppDataBackendOptions(candidate);
+    const mergedOptions = await this.resolveAppDataBackendOptions(candidate, groupId);
     const probe = await createBackend({ type, options: mergedOptions });
     // 顺手用这个实例做远端归属探测（不额外建连接）：同一个远端目录不能换给
     // 别的组，否则新参数一挂上就会和原主互相改写身份与墓碑。读不到就保留旧参数。
@@ -5458,10 +5562,17 @@ export class ConfigRepo implements IConfigRepo {
     const instanceId = pickInstanceId(descriptorNow)
       ?? (isValidGroupInstanceId(instanceIdFromLive) ? instanceIdFromLive : undefined);
 
+    const localSecretFeatures = live?.features?.secretStore
+      ? { secretStore: live.features.secretStore }
+      : undefined;
+
     if (live) {
       await live.dispose();
       this.appDataGroups.delete(groupId);
     }
+    // 本机专属 features（当前只有 `secretStore`）不随引导副本走，重建组时必须显式带过去，
+    // 否则换一次后端参数就等于关掉了这个数据组的秘密存储。
+    const localFeatures = localSecretFeatures;
 
     try {
       // 先让数据组写自己的权威定义（`.meta/backends/`），再回刷引导副本。
@@ -5471,9 +5582,16 @@ export class ConfigRepo implements IConfigRepo {
         nextBackends,
         this.pollIntervalMs,
         this,
-        { backendsAreAuthoritative: true, ...(instanceId ? { instanceId } : {}) },
+        {
+          backendsAreAuthoritative: true,
+          ...(instanceId ? { instanceId } : {}),
+          ...(localFeatures ? { localFeatures } : {}),
+        },
       );
       await group.init();
+      // 换了参数（含凭据）就重新双写：否则旧 `secretRef` 里的 hash 与新明文永远对不上，
+      // 读取会一直回退到明文并刷告警。开关没开时是空操作。
+      await group.refreshSecretRefFor(backendId);
       await this.updateAppDataGroupDescriptor(groupId, group.listDeclaredBackends());
       this.appDataGroups.set(groupId, group);
       return group;
@@ -5487,7 +5605,11 @@ export class ConfigRepo implements IConfigRepo {
           oldBackends,
           this.pollIntervalMs,
           this,
-          { backendsAreAuthoritative: true, ...(instanceId ? { instanceId } : {}) },
+          {
+            backendsAreAuthoritative: true,
+            ...(instanceId ? { instanceId } : {}),
+            ...(localFeatures ? { localFeatures } : {}),
+          },
         );
         await restored.init();
         await this.updateAppDataGroupDescriptor(groupId, restored.listDeclaredBackends());
@@ -5550,7 +5672,7 @@ export class ConfigRepo implements IConfigRepo {
       return this.getAppDataGroupOrThrow(groupId);
     }
     // 转回 inline 前必须先能解析出账号，否则写进去的是空值。
-    const resolved = await this.resolveAppDataBackendOptions(current);
+    const resolved = await this.resolveAppDataBackendOptions(current, groupId);
     return this.replaceAppDataGroupBackend(
       groupId,
       backendId,
@@ -5669,7 +5791,7 @@ export class ConfigRepo implements IConfigRepo {
 
     // fail-closed：只要有一个引用的账号现在解析不出来，就什么也不拆。
     for (const target of targets) {
-      await this.resolveAppDataBackendOptions(target);
+      await this.resolveAppDataBackendOptions(target, groupId);
     }
 
     const oldBackends = declared.map((b) => ({ ...b }));
@@ -5682,6 +5804,10 @@ export class ConfigRepo implements IConfigRepo {
       await live.dispose();
       this.appDataGroups.delete(groupId);
     }
+    // 本机专属 features 不随引导副本走，重建组时显式带过去（见 replaceAppDataGroupBackend）。
+    const localFeatures = live?.features?.secretStore
+      ? { secretStore: live.features.secretStore }
+      : undefined;
 
     try {
       const group = new AppDataGroupImpl(
@@ -5690,7 +5816,11 @@ export class ConfigRepo implements IConfigRepo {
         oldBackends,
         this.pollIntervalMs,
         this,
-        { backendsAreAuthoritative: true, ...(instanceId ? { instanceId } : {}) },
+        {
+          backendsAreAuthoritative: true,
+          ...(instanceId ? { instanceId } : {}),
+          ...(localFeatures ? { localFeatures } : {}),
+        },
       );
       await group.init();
       await this.updateAppDataGroupDescriptor(groupId, group.listDeclaredBackends());
@@ -5706,7 +5836,11 @@ export class ConfigRepo implements IConfigRepo {
           oldBackends,
           this.pollIntervalMs,
           this,
-          { backendsAreAuthoritative: true, ...(instanceId ? { instanceId } : {}) },
+          {
+            backendsAreAuthoritative: true,
+            ...(instanceId ? { instanceId } : {}),
+            ...(localFeatures ? { localFeatures } : {}),
+          },
         );
         await restored.init();
         await this.updateAppDataGroupDescriptor(groupId, restored.listDeclaredBackends());
@@ -6096,6 +6230,8 @@ class AppDataGroupImpl implements AppDataGroup {
   private pausedBackendIds = new Set<string>();
   private pausedStateLoaded = false;
   private backendStates: Map<string, BackendSyncState> = new Map();
+  /** 解析早于建档的回退记录（见 `noteSecretFallback()`），建档时补进状态。 */
+  private pendingSecretFallbacks: Map<string, SecretFallbackState> = new Map();
   private disposed = false;
   /** 同步对事件订阅者，见 `onSyncEvent()`。 */
   private syncEventHandlers = new Set<(event: SyncGroupSyncEvent) => void>();
@@ -6159,6 +6295,12 @@ class AppDataGroupImpl implements AppDataGroup {
        * 覆盖 `.meta/backends/`；普通 `getAppDataGroup` 读取时以磁盘为准。
        */
       backendsAreAuthoritative?: boolean;
+      /**
+       * 本机专属的 `features`（例如 `secretStore` 开关）。参与本机 `.meta/group.json`
+       * 与运行期判断，但**不**进 `_declaredFeatures`，所以不会随引导副本同步出去。
+       * 换参数（`replaceAppDataGroupBackend`）会把旧组的这份状态带过来。
+       */
+      localFeatures?: Partial<SyncGroupFeatures>;
     } = {},
   ) {
     this.groupId = groupId;
@@ -6169,6 +6311,7 @@ class AppDataGroupImpl implements AppDataGroup {
     this.features = {
       ...DATA_GROUP_DEFAULT_FEATURES,
       ...descriptor.features,
+      ...(descriptor.localFeatures ?? {}),
       // Tombstones are the deletion-correctness primitive: always on.
       tombstones: true,
     };
@@ -6356,17 +6499,167 @@ class AppDataGroupImpl implements AppDataGroup {
     }
   }
 
+  /** 本机这个数据组的秘密存储开关（本会话内显式覆盖；持久值在本机 `.meta/group.json`）。 */
+  private secretStoreFeatureOverride?: boolean;
+
+  /**
+   * 本机这个数据组是否启用秘密存储。
+   *
+   * 只认本机 `.meta/group.json`：数据组的引导副本 `features` 会随 `.config/`
+   * 同步出去，把开关放那里等于让一台设备打开后所有设备都依赖 provider。
+   */
+  async isSecretStoreEnabled(): Promise<boolean> {
+    if (!this.parent.hasSecretStore()) return false;
+    if (this.secretStoreFeatureOverride !== undefined) return this.secretStoreFeatureOverride;
+    const local = await readGroupDescriptor(this.localFS).catch(() => null);
+    return local?.features?.secretStore === true;
+  }
+
+  /**
+   * 打开/关闭本机这个数据组的秘密存储。
+   *
+   * 只写本机 `.meta/group.json`（在同步排除表里，不会同步出去）；`_declaredFeatures`
+   * 保持不动，所以回刷引导副本时也不会把这个开关带出去。关闭只停写新 ref，
+   * 不删库、不改已有 ref。
+   */
+  async enableSecretStore(enabled = true): Promise<void> {
+    if (this.disposed) throw new Error('DataSyncGroup has been disposed');
+    this.secretStoreFeatureOverride = enabled;
+    this.features.secretStore = enabled;
+    try {
+      await this.writeOwnGroupDescriptor();
+    } catch (err) {
+      log.warn(`[AppDataGroup:${this.groupId}] failed to persist secretStore switch:`, err);
+    }
+  }
+
+  /** 关掉本机的秘密存储（等价于 `enableSecretStore(false)`）。 */
+  async disableSecretStore(): Promise<void> {
+    await this.enableSecretStore(false);
+  }
+
+  /**
+   * 把 vault 字节直推给本组每个可写副本（本地主存储也算一个目标）。
+   *
+   * 与配置组同一套协议（`vault-sync`）：blob 内容寻址 + manifest 提交点；
+   * 只读镜像（`accessMode: 'ro'`）不写、只作读取候选。vault 路径本身在
+   * `PERMANENT_SYNC_EXCLUSIONS` 里，所以不走同步对，必须这样直写。
+   */
+  private async commitDataVaultBytes(bytes: Uint8Array): Promise<VaultCommitOutcome> {
+    const paths = vaultPaths('data');
+    const targets: VaultFsTarget[] = [{ id: this.localBackendId, fs: this.localFS as any }];
+    for (const [id, backend] of this.dataBackends) {
+      targets.push({
+        id,
+        fs: backend.instance as any,
+        accessMode: backend.desc.accessMode === 'ro' ? 'ro' : 'rw',
+      });
+    }
+    try {
+      const result = await writeVaultToTargets(targets, paths, bytes, { node: this.parent.nodeId });
+      return {
+        committed: result.committed,
+        skipped: result.skipped,
+        stale: result.stale.map((s) => ({ id: s.id, code: s.code })),
+      };
+    } catch (err: any) {
+      log.warn(`[AppDataGroup:${this.groupId}] vault 写入失败：`, err?.message ?? err);
+      return {
+        committed: [],
+        stale: targets.map((t) => ({ id: t.id, code: 'blob-write-failed' })),
+      };
+    }
+  }
+
+  /** 回退写进本组的 `BackendSyncState`（UI 常驻提示的数据源）。 */
+  private noteSecretFallback(record: SecretFallbackRecord): void {
+    const state: SecretFallbackState = {
+      field: record.field,
+      reason: record.reason,
+      timestamp: record.timestamp,
+    };
+    const existing = this.backendStates.get(record.backendId);
+    if (existing) {
+      existing.secretFallback = state;
+      return;
+    }
+    // 连接时解析早于 `backendStates` 建档（实例还没建出来），先存着，建档时补上。
+    this.pendingSecretFallbacks.set(record.backendId, state);
+  }
+
+  /** 数据组的秘密解析/双写注入项（回退同时写本组的 `BackendSyncState`）。 */
+  private dataSecretDeps(): SecretResolveDeps {
+    const deps = this.parent.dataSecretDeps(this.groupId, (bytes) => this.commitDataVaultBytes(bytes));
+    const record = deps.onFallback;
+    deps.onFallback = (entry) => {
+      record?.(entry);
+      this.noteSecretFallback(entry);
+    };
+    return deps;
+  }
+
+  /**
+   * 双写密钥字段并返回带 `secretRef` 的描述符；开关未开时原样返回。
+   *
+   * 顺序沿用 `dualWriteSecretOptions()`：条目 → 提交 vault → 才写 ref。
+   * 库打不开 / 写不进去时只留一条回退痕迹，绝不阻断描述符落盘（明文仍在）。
+   */
+  private async dualWriteDataDescriptor(
+    desc: AppDataBackendDescriptor,
+  ): Promise<AppDataBackendDescriptor> {
+    if (!(await this.isSecretStoreEnabled())) return desc;
+    try {
+      const { descriptor, resolutions } = await dualWriteSecretOptions(this.dataSecretDeps(), desc);
+      this.parent.noteSecretResolutions(resolutions, this.groupId);
+      return descriptor as AppDataBackendDescriptor;
+    } catch (err) {
+      this.parent.recordDataSecretFallback(this.groupId, {
+        backendId: desc.id,
+        field: '*',
+        reason: secretReasonFromError(err),
+        timestamp: Date.now(),
+      });
+      log.warn(`[AppDataGroup:${this.groupId}] 秘密双写失败（${desc.id}）：`, (err as Error)?.message ?? err);
+      return desc;
+    }
+  }
+
+  /**
+   * 重新双写某个已声明后端的密钥并改写 `.meta/backends/{id}.json`。
+   *
+   * 换后端参数（`replaceAppDataGroupBackend`）时用：新凭据要覆盖库里同一 entry 的
+   * 值，否则 `secretRef` 里的 hash 永远对不上，读取会一直回退并告警。
+   */
+  async refreshSecretRefFor(backendId: string): Promise<void> {
+    if (!(await this.isSecretStoreEnabled())) return;
+    const current = this._backends.find((b) => b.id === backendId);
+    if (!current) return;
+    const enriched = await this.dualWriteDataDescriptor(current);
+    if (enriched === current) return;
+    this._backends = this._backends.map((b) => (b.id === backendId ? enriched : b));
+    const live = this.dataBackends.get(backendId);
+    if (live) live.desc = enriched;
+    try {
+      await writeBackendMetaDescriptor(this.localFS, enriched);
+    } catch (err) {
+      log.warn(`[AppDataGroup:${this.groupId}] failed to rewrite ${backendId} with secretRef:`, err);
+    }
+  }
+
   /** Write this group's own `.meta/group.json` (idempotent: identical bytes → no write). */
   async writeOwnGroupDescriptor(): Promise<void> {
     // 没有身份时**不要**顺手生成一个：空组（还没配任何后端）不需要身份，
     // 提前落一个随机 UUID 反而会让“首次接入一个已有身份的远端根”变成冲突。
+    // 已有的 `features` 先读出来合并：本机开关（如 `secretStore`）只存在这个文件里，
+    // 用构造参数默认值整份覆盖等于换一次参数就把开关关掉。
+    const existing = await readGroupDescriptor(this.localFS).catch(() => null);
     await writeGroupDescriptor(this.localFS, {
       schemaVersion: 2,
       kind: 'data',
       id: this.groupId,
       ...(this.instanceId ? { instanceId: this.instanceId } : {}),
       ...(this.name ? { name: this.name } : {}),
-      features: this.features,
+      features: { ...(existing?.features ?? {}), ...this.features },
     });
   }
 
@@ -6691,7 +6984,7 @@ class AppDataGroupImpl implements AppDataGroup {
         let inst: any;
         try {
           // config 模式的账号在连接时现取（声明里没有凭据）。
-          const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+          const runtimeOptions = await this.parent.resolveAppDataBackendOptionsForGroup(desc, this.groupId, (record) => this.noteSecretFallback(record));
           inst = await createBackend({ type: desc.type, options: runtimeOptions });
         } catch (err) {
           roots.push({ backendId: desc.id, ok: false, reason: `创建后端失败：${(err as Error)?.message ?? String(err)}` });
@@ -6768,7 +7061,7 @@ class AppDataGroupImpl implements AppDataGroup {
     }
     let instance: any;
     try {
-      const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+      const runtimeOptions = await this.parent.resolveAppDataBackendOptionsForGroup(desc, this.groupId, (record) => this.noteSecretFallback(record));
       instance = await createBackend({ type: desc.type, options: runtimeOptions });
     } catch (err) {
       return { mode, ok: false, reason: `创建后端失败：${(err as Error)?.message ?? String(err)}` };
@@ -7043,7 +7336,7 @@ class AppDataGroupImpl implements AppDataGroup {
       if (desc.credentialMode !== 'config' || !desc.accountBackendId) continue;
       const recorded = this.backendStates.get(desc.id)?.credentialFingerprint;
       try {
-        const runtime = await this.parent.resolveAppDataBackendOptions(desc);
+        const runtime = await this.parent.resolveAppDataBackendOptionsForGroup(desc, this.groupId, (record) => this.noteSecretFallback(record));
         const current = accountFingerprint(desc.type, runtime);
         if (recorded && current !== recorded) {
           out.push({
@@ -7153,7 +7446,7 @@ class AppDataGroupImpl implements AppDataGroup {
       try {
         // credentialMode=config 的后端描述符不含账号：连接前从配置同步组现取
         // （解析结果只在内存里，绝不回写描述符）。
-        const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+        const runtimeOptions = await this.parent.resolveAppDataBackendOptionsForGroup(desc, this.groupId, (record) => this.noteSecretFallback(record));
         instance = await createBackendWatched(
           { type: desc.type, options: runtimeOptions },
           {
@@ -7730,7 +8023,7 @@ class AppDataGroupImpl implements AppDataGroup {
       ...(meta?.credentialMode !== undefined ? { credentialMode: meta.credentialMode } : {}),
       ...(meta?.accessMode !== undefined ? { accessMode: meta.accessMode } : {}),
     });
-    const runtimeOptions = await this.parent.resolveAppDataBackendOptions(declared);
+    const runtimeOptions = await this.parent.resolveAppDataBackendOptionsForGroup(declared, this.groupId, (record) => this.noteSecretFallback(record));
     const instance = await createBackend({ type, options: runtimeOptions });
 
     // 第一次加后端才定身份：先看本地描述符，再看这个根是否已有身份（老组的随机值
@@ -7778,7 +8071,7 @@ class AppDataGroupImpl implements AppDataGroup {
     const localSyncable = backendToSyncableFS(this.localFS, `local(${this.groupId})`);
     const pair = this.addDataPair(declared, instance, localSyncable, syncable);
 
-    const desc: AppDataBackendDescriptor = { ...declared, createdAt: Date.now() };
+    let desc: AppDataBackendDescriptor = { ...declared, createdAt: Date.now() };
     this.dataBackends.set(id, { instance, syncable, pairId: pair.pairId, desc });
     this.backendStates.set(id, {
       backendId: id,
@@ -7786,10 +8079,24 @@ class AppDataGroupImpl implements AppDataGroup {
       ...(declared.credentialMode === 'config'
         ? { credentialFingerprint: accountFingerprint(type, runtimeOptions) }
         : {}),
+      ...(this.pendingSecretFallbacks.has(id)
+        ? { secretFallback: this.pendingSecretFallbacks.get(id) }
+        : {}),
     });
+    this.pendingSecretFallbacks.delete(id);
     this.trackSyncErrors(id, pair.pairId);
     this._backends = [...this._backends.filter(b => b.id !== id), desc];
     log.log(`[AppDataGroup:${this.groupId}] addBackend: ${id} (${type}) connected, pair=${pair.pairId}`);
+
+    // 秘密存储：把密钥写进库并直推到本组每个副本（含刚接入的这一个），
+    // 成功后才带着 `secretRef` 落描述符。失败只留回退痕迹，描述符照常落盘。
+    const enriched = await this.dualWriteDataDescriptor(desc);
+    if (enriched !== desc) {
+      desc = enriched;
+      const live = this.dataBackends.get(id);
+      if (live) live.desc = enriched;
+      this._backends = this._backends.map((b) => (b.id === id ? enriched : b));
+    }
 
     // 先写数据组自己的权威定义（`.meta/backends/{id}.json`），再让新 pair 首同步，
     // 这样对端在拉取数据时已经能读到完整拓扑。
@@ -7988,7 +8295,7 @@ class AppDataGroupImpl implements AppDataGroup {
   private async connectOneDataBackend(desc: AppDataBackendDescriptor): Promise<void> {
     let instance: any;
     try {
-      const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+      const runtimeOptions = await this.parent.resolveAppDataBackendOptionsForGroup(desc, this.groupId, (record) => this.noteSecretFallback(record));
       instance = await createBackendWatched(
         { type: desc.type, options: runtimeOptions },
         {

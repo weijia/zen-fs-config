@@ -584,7 +584,17 @@ hash 证明的是「同内容」，不是「权威」。它只能说明库里的
 
 `secretFallback: 'strict'` 下任何回退直接抛 `SecretFallbackError` —— 给测试和「不允许静默降级」的宿主用。默认 `allow`。
 
-### 6.7 阶段 2 边界（本轮刻意不做）
+### 6.7 数据组的写入链路（第 9 轮补齐）
+
+配置组与数据组的双写入口不同，规则相同：
+
+- 配置组：`writeBackendDescriptor()` 入口先过 `dualWriteSecretOptions()`，再落清单/影子文件；
+- 数据组：`addBackend()` 在「实例建好、pair 建好、`dataBackends` 登记完」之后、写 `.meta/backends/{id}.json` 之前双写。此时 vault 的 fan-out 目标已经包含刚接入的这个根，否则新后端永远拿不到 vault；
+- `replaceAppDataGroupBackend()` 换参数后调用 `refreshSecretRefFor()`：同一 entry 覆盖新值、`secretRef` 的 hash 跟着更新。不重写的话旧 hash 与新明文永远对不上，读取会一直回退并刷告警；
+- 开关：`enableSecretStore()` / `disableSecretStore()` 只写本机 `.meta/group.json` 的 `features.secretStore`，不进引导副本。数据组的 `dataLocalLayout` 在「有/无远端后端」之间会切换成本地库，重建组（replace / refreshCredentials / 回滚）时用 `localFeatures` 把这份本机状态带过去，避免换一次参数就把开关关掉；
+- 事件：数据组的回退发 `groupKind: 'data'` + 真实 `groupId`；回退记录同时写 `BackendSyncState.secretFallback`（连接时解析早于建档的，先挂 `pendingSecretFallbacks`，建档时补上）。
+
+### 6.8 阶段 2 边界（本轮刻意不做）
 
 - 不删明文；
 - 不做条目级合并（多个后端写同一 entry 的冲突留给阶段 2）；

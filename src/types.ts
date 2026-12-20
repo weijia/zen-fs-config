@@ -932,6 +932,17 @@ export interface AppDataGroup extends SyncGroupHandle {
    * 旧版本没有该方法，调用方按可选处理。
    */
   checkCredentialStaleness?: () => Promise<CredentialStalenessEntry[]>;
+  /**
+   * 打开/关闭**本机这个数据组**的秘密存储（写本机 `.meta/group.json` 的
+   * `features.secretStore`；该文件在同步排除表里，开关不会同步出去）。
+   *
+   * 开启后新增/替换后端时会把密钥字段双写进 KDBX 并在描述符上写 `secretRef`，
+   * 明文照旧保留（阶段 1）。关闭只停写新 ref，不删库、不改已有 ref。
+   * 旧版本没有这些方法，调用方按可选处理。
+   */
+  enableSecretStore?: (enabled?: boolean) => Promise<void>;
+  disableSecretStore?: () => Promise<void>;
+  isSecretStoreEnabled?: () => Promise<boolean>;
 }
 
 
