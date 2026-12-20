@@ -163,7 +163,7 @@ import {
 } from './canonical-json';
 import { acquireSharedBackend, type SharedBackendHandle } from './backend-pool';
 import { dualWriteSecretOptions, resolveSecretOptions, type SecretFallbackRecord, type SecretResolveDeps, type VaultCommitOutcome } from './secret-resolve';
-import { vaultPaths, secretReasonFromError, type SecretFallbackState, type SecretResolution, type SecretStore } from './secret-store';
+import { vaultPaths, secretEntryName, secretReasonFromError, type SecretFallbackState, type SecretResolution, type SecretStore } from './secret-store';
 import { writeVaultToTargets, type VaultFsTarget } from './vault-sync';
 import type {
   TombstoneType,
@@ -3774,6 +3774,33 @@ export class ConfigRepo implements IConfigRepo {
     }
   }
 
+  /**
+   * 后端被删除时，把它的 KDBX 条目**软删**（条目标 `deletedAt`），不硬删。
+   *
+   * 硬删的风险：别的设备上可能还残留这份描述符，同步回来时会带着 `secretRef`
+   * 却找不到条目 —— 那等于「凭据凭空消失」，而明文在阶段 1 还在，反而更难解释。
+   * 软删保留数据；同一 id 被重新添加时，条目名 `backend/{id}` 可原地复用。
+   *
+   * 失败只记日志：`removeBackend()` 不能被库的问题阻塞（库没解锁、远端 5xx 都不该
+   * 让用户删不掉一个后端）。`commit` 由调用方给 —— 配置组与数据组的 fan-out 目标不同。
+   */
+  async softDeleteSecretEntry(
+    backendId: string,
+    commit: (bytes: Uint8Array) => Promise<VaultCommitOutcome>,
+  ): Promise<void> {
+    if (!this.secretStore) return;
+    const name = secretEntryName(backendId);
+    try {
+      const existing = await this.secretStore.getEntry(name);
+      if (!existing) return;
+      await this.secretStore.deleteEntry(name, { soft: true });
+      const bytes = await this.secretStore.exportBytes();
+      if (bytes) await commit(bytes);
+    } catch (err: any) {
+      log.warn(`[ConfigRepo] 软删 KDBX 条目 ${name} 失败：`, err?.message ?? err);
+    }
+  }
+
   /** 解析一个配置组后端的密钥字段（未启用时原样返回 `desc.options`）。 */
   private async resolveConfigBackendOptions(desc: BackendDescriptor): Promise<Record<string, unknown>> {
     if (!(await this.isSecretStoreActive())) return desc.options;
@@ -4210,6 +4237,10 @@ export class ConfigRepo implements IConfigRepo {
       // 3. Stop watching and remove sync pair
       this.syncEngine.removePair(live.pairId);
       log.log(`[ConfigRepo] removeBackend: sync pair ${live.pairId} removed`);
+
+      // 3b. KDBX 条目软删：此时副本句柄还在，vault 能推到剩下的副本上。
+      //     （顺序不能挪到 dispose 之后 —— 那时已经没有可写的 FS 了。）
+      await this.softDeleteSecretEntry(id, (bytes) => this.commitVaultBytes(bytes));
 
       // 4. Remove from replica map（含暂停的那张表）
       this.replicaBackends.delete(id);
@@ -8155,6 +8186,11 @@ class AppDataGroupImpl implements AppDataGroup {
       this.syncEngine.removePair(pausedBackend.pairId);
       this.pausedDataBackends.delete(id);
     }
+
+    // KDBX 条目软删（S35）：数据组的条目也要清，否则同一 id 重新添加时会读到
+    // 上一轮的旧凭据。放在摘掉 pair / 移出 `dataBackends` 之后 —— vault 只需推给
+    // 本组**剩下**的副本，不必再写给正要离开的那个后端。
+    await this.parent.softDeleteSecretEntry(id, (bytes) => this.commitDataVaultBytes(bytes));
     // 删掉的后端不该留在暂停清单里。
     await this.loadPausedBackends();
     if (this.pausedBackendIds.delete(id)) {

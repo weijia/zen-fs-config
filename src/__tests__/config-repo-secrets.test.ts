@@ -1,4 +1,4 @@
-﻿/**
+/**
  * ConfigRepo 的秘密存储接线：双写、解析优先级、回退留痕、组开关、同步排除。
  *
  * 用内存 provider 替身（不引 kdbx），只验库层是否按阶段 1 的约定接线：
@@ -64,6 +64,7 @@ const OPTIONS = { password: 'hunter2', owner: 'vivian', repo: 'notes' };
 
 interface RepoLike {
   addBackend(id: string, type: string, options: Record<string, unknown>): Promise<void>;
+  removeBackend(id: string): Promise<void>;
   enableSecretStoreForGroup(enabled?: boolean): Promise<void>;
   disableSecretStoreForGroup(): Promise<void>;
   getSecretResolution(): SecretResolution[];
@@ -208,10 +209,66 @@ describe('ConfigRepo 秘密存储接线', () => {
     expect(store.raw().has('backend/vault-7')).toBe(true);
   });
 
+  it('库里被直接改过（条目比 ref 新）→ 回退明文并标 vault-ahead', async () => {
+    // 条目时间戳用「未来时间」，模拟另一台设备只写了 KDBX / 有人手工编辑了库：
+    // 明文才是阶段 1 的权威，这份改动会被忽略，但必须留常驻提示（S30，唯一有损场景）。
+    const store = createFakeSecretStore({ now: () => Date.now() + 60_000 });
+    const repo = await makeRepo('vault-ahead', store);
+    await repo.enableSecretStoreForGroup();
+    await repo.addBackend('vault-11', 'VaultDemo', { ...OPTIONS });
+
+    await store.putEntry('backend/vault-11', { password: 'edited-in-vault' });
+
+    const resolved = await repo.resolveConfigBackendOptions(descriptorOf(repo, 'vault-11'));
+    expect(resolved.password).toBe('hunter2');
+    expect(resolutionOf(repo, 'vault-11', 'password')).toMatchObject({
+      source: 'inline',
+      reason: 'vault-ahead',
+    });
+  });
+
   it('密钥库路径进配置组同步排除表', async () => {
     const repo = await makeRepo('exclusions');
     for (const prefix of vaultPaths('config').excludePrefixes) {
       expect(repo.tombstoneExcludePrefixes).toContain(prefix);
     }
+  });
+
+  it('删后端：KDBX 条目软删（保留字段 + deletedAt），描述符与条目解耦', async () => {
+    const store = createFakeSecretStore();
+    const repo = await makeRepo('remove-soft', store);
+    await repo.enableSecretStoreForGroup();
+    await repo.addBackend('vault-9', 'VaultDemo', { ...OPTIONS });
+    expect(store.raw().get('backend/vault-9')?.fields.password).toBe('hunter2');
+
+    const exportsBefore = store.exportCount();
+    await repo.removeBackend('vault-9');
+
+    // 软删而不是硬删：字段还在，只多 deletedAt。
+    const entry = store.raw().get('backend/vault-9');
+    expect(entry).toBeTruthy();
+    expect(entry?.fields.password).toBe('hunter2');
+    expect(entry?.deletedAt).toBeGreaterThan(0);
+    // 删完要重推一次 vault（别的副本上那份还标着「未删」）。
+    expect(store.exportCount()).toBeGreaterThan(exportsBefore);
+    // 描述符没了，但库里不产生空库 / 抛错。
+    expect(descriptorOf(repo, 'vault-9')).toBeUndefined();
+  });
+
+  it('删后端时 provider 抛错：removeBackend 仍然成功（库的问题不能挡住删后端）', async () => {
+    const store = createFakeSecretStore();
+    const repo = await makeRepo('remove-fail', store);
+    await repo.enableSecretStoreForGroup();
+    await repo.addBackend('vault-10', 'VaultDemo', { ...OPTIONS });
+
+    // 让 getEntry 抛「库没解锁」
+    (store as any).getEntry = async () => {
+      const err = new Error('locked');
+      (err as any).code = 'ECREDLOCKED';
+      throw err;
+    };
+    await expect(repo.removeBackend('vault-10')).resolves.toBeUndefined();
+    expect(store.raw().get('backend/vault-10')?.deletedAt).toBeUndefined();
+    expect(descriptorOf(repo, 'vault-10')).toBeUndefined();
   });
 });

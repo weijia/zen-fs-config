@@ -180,7 +180,18 @@ export async function resolveSecretOptions(
     }
     if (hashSecretValue(vaultValue) !== refHash) {
       // 库里内容与 descriptor 记录的 hash 不一致：库被改过 / 版本落后，一律用明文。
-      fallback(field, 'hash-mismatch');
+      //
+      // 两种情形要区分（阶段 1 都退回明文，但含义完全不同）：
+      // - 条目比 ref 新（`vault-ahead`）：有人直接改了 KDBX，或另一台设备只写了库。
+      //   这份改动在阶段 1 会被丢掉 —— 必须留一条常驻提示，否则「改了却没生效」
+      //   对用户是完全静默的（附录 B · S30，唯一一个「有损」场景）。
+      // - 否则（`hash-mismatch`）：明文改过但没重新双写，属于正常的中间态。
+      // ref 没带 `updatedAt`（早期版本写的 ref）时无从比较，按 `hash-mismatch` 处理，
+      // 免得把「版本差异」误报成「库比描述符新」。
+      const refUpdatedAt = typeof ref.updatedAt === 'number' ? ref.updatedAt : 0;
+      const entryUpdatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
+      const ahead = refUpdatedAt > 0 && entryUpdatedAt > refUpdatedAt;
+      fallback(field, ahead ? 'vault-ahead' : 'hash-mismatch');
       continue;
     }
 

@@ -179,4 +179,54 @@ describe('数据组秘密密钥双写', () => {
     expect(store.raw().get(ENTRY)?.fields.password).toBe('rotated');
     await repo.dispose();
   });
+
+  it('删后端：KDBX 条目软删（保留字段 + deletedAt），重新加同 id 时复用条目', async () => {
+    const store = createFakeSecretStore();
+    const { repo, group } = await makeGroup('remove', store);
+    await group.enableSecretStore();
+    await group.addBackend('b1', 'DataWriteDemo', { password: 'hunter2', repo: 'r1' });
+
+    const exportsBefore = store.exportCount();
+    await group.removeBackend('b1');
+
+    // 软删：条目还在、字段没丢、只多一个 deletedAt —— 别机残留描述符同步回来时
+    // 不至于「凭据凭空消失」。
+    const entry = store.raw().get(ENTRY);
+    expect(entry).toBeTruthy();
+    expect(entry?.fields.password).toBe('hunter2');
+    expect(entry?.deletedAt).toBeGreaterThan(0);
+    // 软删后要推一次 vault，否则别的副本上仍是「未删」的那份。
+    expect(store.exportCount()).toBeGreaterThan(exportsBefore);
+    expect(group.listDeclaredBackends().some((b) => b.id === 'b1')).toBe(false);
+
+    // 同一 id 加回来：条目名原地复用，不产生第二条。
+    await group.addBackend('b1', 'DataWriteDemo', { password: 'again', repo: 'r1' });
+    expect(store.raw().size).toBe(1);
+    expect(store.raw().get(ENTRY)?.fields.password).toBe('again');
+    expect(store.raw().get(ENTRY)?.deletedAt).toBeUndefined();
+    expect(declared(group, 'b1').secretRef).toMatchObject({
+      entry: ENTRY,
+      fields: { password: { hash: hashSecretValue('again') } },
+    });
+    await repo.dispose();
+  });
+
+  it('删后端时库里没有条目 / 没注入 provider → 都不报错', async () => {
+    // 没注入 provider：整条路径不存在。
+    const plain = await makeGroup('remove-nostore');
+    await plain.group.addBackend('b1', 'DataWriteDemo', { password: 'hunter2', repo: 'r1' });
+    await plain.group.removeBackend('b1');
+    expect(plain.group.listDeclaredBackends()).toHaveLength(0);
+    await plain.repo.dispose();
+
+    // 注入了 provider 但这个后端从未双写（条目不存在）：不应写空库、不应抛。
+    const store = createFakeSecretStore();
+    const { repo, group } = await makeGroup('remove-noentry', store);
+    await group.addBackend('b1', 'DataWriteDemo', { password: 'hunter2', repo: 'r1' });
+    const exportsBefore = store.exportCount();
+    await group.removeBackend('b1');
+    expect(store.raw().size).toBe(0);
+    expect(store.exportCount()).toBe(exportsBefore);
+    await repo.dispose();
+  });
 });

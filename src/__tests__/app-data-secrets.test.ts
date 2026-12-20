@@ -83,12 +83,12 @@ function descriptor(ref?: unknown): any {
   };
 }
 
-function refWith(hash: string): unknown {
+function refWith(hash: string, updatedAt = 1): unknown {
   return {
     vault: vaultPaths('data').vault,
     entry: PLACE,
     fields: { password: { hash } },
-    updatedAt: 1,
+    updatedAt,
   };
 }
 
@@ -114,7 +114,7 @@ describe('数据组秘密解析', () => {
     expect(resolutions[0]).toMatchObject({ backendId: 'data-1', field: 'password', source: 'kdbx' });
   });
 
-  it('库里被改成别的值 → hash-mismatch 回退明文并留 reason', async () => {
+  it('库里被改成别的值且条目比 ref 新 → vault-ahead 回退明文并留 reason', async () => {
     const store = createFakeSecretStore({ entries: { [PLACE]: { password: 'tampered' } } });
     const repo = await makeRepo('tampered', store);
     const resolved = await repo.resolveAppDataBackendOptions(
@@ -123,6 +123,21 @@ describe('数据组秘密解析', () => {
     expect(resolved.password).toBe('hunter2');
     const resolutions = repo.getSecretResolution();
     expect(resolutions[0]).toMatchObject({
+      backendId: 'data-1',
+      field: 'password',
+      source: 'inline',
+      reason: 'vault-ahead',
+    });
+  });
+
+  it('库里值与 ref 不一致但条目更旧（库没跟上）→ hash-mismatch', async () => {
+    const store = createFakeSecretStore({ entries: { [PLACE]: { password: 'tampered' } } });
+    const repo = await makeRepo('stale-vault', store);
+    const resolved = await repo.resolveAppDataBackendOptions(
+      descriptor(refWith(hashSecretValue('hunter2'), Number.MAX_SAFE_INTEGER)),
+    );
+    expect(resolved.password).toBe('hunter2');
+    expect(repo.getSecretResolution()[0]).toMatchObject({
       backendId: 'data-1',
       field: 'password',
       source: 'inline',

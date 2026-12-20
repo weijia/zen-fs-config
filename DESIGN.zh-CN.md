@@ -594,7 +594,19 @@ hash 证明的是「同内容」，不是「权威」。它只能说明库里的
 - 开关：`enableSecretStore()` / `disableSecretStore()` 只写本机 `.meta/group.json` 的 `features.secretStore`，不进引导副本。数据组的 `dataLocalLayout` 在「有/无远端后端」之间会切换成本地库，重建组（replace / refreshCredentials / 回滚）时用 `localFeatures` 把这份本机状态带过去，避免换一次参数就把开关关掉；
 - 事件：数据组的回退发 `groupKind: 'data'` + 真实 `groupId`；回退记录同时写 `BackendSyncState.secretFallback`（连接时解析早于建档的，先挂 `pendingSecretFallbacks`，建档时补上）。
 
-### 6.8 阶段 2 边界（本轮刻意不做）
+### 6.8 删后端：KDBX 条目软删（S35，第 10 轮）
+
+删后端时条目不能硬删：别的副本 / 别的设备可能还在用同一 entry，硬删会让它们变成 `entry-missing`；手工误删也无法回溯。做法是 `removeBackend()` 在「摘掉 pair、从 `dataBackends` 退登记、不再 fan-out 给它」之后，调 `softDeleteSecretEntry(id)`：`getEntry()` 不存在就直接返回（不写空库、不产生新 revision），存在则 `deleteEntry(name, {soft:true})` → `exportBytes()` → 走该组自己的 `commitVaultBytes`，所以这次软删只会推给剩下的副本。任何失败只 `log.warn`，**绝不让软删失败挡住后端删除**。
+
+### 6.9 `vault-ahead`：库比描述符新（S30，第 10 轮）
+
+`resolveSecretOptions()` 在「库值 hash ≠ ref hash」时再比一次时间戳：条目 `updatedAt` 比 ref 的 `updatedAt` 新 → `vault-ahead`，否则才是 `hash-mismatch`。
+
+- 两者都回退明文（阶段 1 明文是权威），区别只在语义与提示强度：`hash-mismatch` 是「明文改过、还没重新双写」的正常中间态，`vault-ahead` 是**唯一有损场景**——库侧被别的设备或人手工改过的值会被忽略，必须常驻提示。
+- ref 没带 `updatedAt`（早期版本写的 ref）时按 `hash-mismatch` 处理，避免把版本差异误报成「库更新」。
+- 只记录、不自动覆盖：自动合并留给阶段 2。
+
+### 6.10 阶段 2 边界（本轮刻意不做）
 
 - 不删明文；
 - 不做条目级合并（多个后端写同一 entry 的冲突留给阶段 2）；

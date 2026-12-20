@@ -12,7 +12,7 @@ import type { SecretStore, SecretStoreEntry, SecretPutResult } from '../../secre
 
 export interface FakeSecretStore extends SecretStore {
   /** 直接读原始字段表（断言用）。 */
-  raw(): Map<string, { fields: Record<string, string>; updatedAt: number }>;
+  raw(): Map<string, { fields: Record<string, string>; updatedAt: number; deletedAt?: number }>;
   /** 导出次数（断言幂等：没改就不该导出）。 */
   exportCount(): number;
 }
@@ -24,16 +24,22 @@ export interface FakeSecretStoreOptions {
   /** 每次 `putEntry` 抛这个错误码。 */
   throwOnPut?: string;
   identity?: string;
+  /**
+   * 条目时间戳来源。默认从 1000 起自增（远小于 `Date.now()`，适合「库比 ref 旧」的用例）；
+   * 要测 `vault-ahead`（条目比 ref 新）就传一个大于当前时间的值。
+   */
+  now?: () => number;
 }
 
 export function createFakeSecretStore(options: FakeSecretStoreOptions = {}): FakeSecretStore {
-  const map = new Map<string, { fields: Record<string, string>; updatedAt: number }>();
+  const map = new Map<string, { fields: Record<string, string>; updatedAt: number; deletedAt?: number }>();
   let clock = 1000;
+  const nextStamp = (): number => (options.now ? options.now() : (clock += 1));
   let dirty = false;
   let exports = 0;
 
   for (const [name, fields] of Object.entries(options.entries ?? {})) {
-    map.set(name, { fields: { ...fields }, updatedAt: (clock += 1) });
+    map.set(name, { fields: { ...fields }, updatedAt: nextStamp() });
   }
 
   const fail = (code?: string) => {
@@ -56,13 +62,26 @@ export function createFakeSecretStore(options: FakeSecretStoreOptions = {}): Fak
         && Object.keys(fields).every((key) => existing.fields[key] === fields[key])
         && Object.keys(existing.fields).every((key) => fields[key] === existing.fields[key]);
       clock += 1;
-      map.set(name, { fields: { ...fields }, updatedAt: clock });
+      const stamp = nextStamp();
+      // 复用同一个条目名时（后端删了又加回来）软删标记要清掉，与 provider 的复活语义一致。
+      map.set(name, { fields: { ...fields }, updatedAt: stamp });
       if (!same) dirty = true;
-      return { updatedAt: clock, changed: !same };
+      return { updatedAt: stamp, changed: !same };
     },
-    async deleteEntry(name: string): Promise<void> {
-      map.delete(name);
-      dirty = true;
+    /**
+     * `soft: true` 只打 `deletedAt` 标记、保留字段；默认硬删。
+     * 阶段 1 的 `removeBackend()` 走软删（S35），所以这个分支要被真实测到。
+     */
+    async deleteEntry(name: string, options?: { soft?: boolean }): Promise<void> {
+      if (options?.soft) {
+        const existing = map.get(name);
+        if (!existing) return;
+        existing.deletedAt = nextStamp();
+        dirty = true;
+        return;
+      }
+      const had = map.delete(name);
+      if (had) dirty = true;
     },
     async listEntries(): Promise<string[]> {
       return Array.from(map.keys());
