@@ -15,6 +15,7 @@ import type {
   SecretStore,
   SecretResolution,
 } from './secret-store';
+import type { BackendProgress } from './progress-watchdog';
 
 // ---------------------------------------------------------------------------
 // Backend Topology
@@ -529,6 +530,13 @@ export interface BackendSyncState {
    * 见 `SecretFallbackState`；UI 据此渲染一条不会自己消失的提示。
    */
   secretFallback?: SecretFallbackState;
+  /**
+   * 建实例期间的最近一次进展（可选，仅远端阶段未结束时出现）。
+   *
+   * 用来把「慢但一直在推进」和「真的卡死」区分开：UI 显示成「预载 318/532」，
+   * 而判死口径是「连续 N 秒没有新进展」，不是总耗时。
+   */
+  progress?: BackendProgress & { at: number };
 }
 
 /**

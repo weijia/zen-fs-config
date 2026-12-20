@@ -71,6 +71,10 @@ import {
 import { versionPathFor, incrementVersion, writeVersion, readVersion, sha256 } from './version';
 import { computeBackendKey, type BackendKey, type BackendOp } from './backend-key';
 import {
+  withProgressWatchdog,
+  type BackendProgress,
+} from './progress-watchdog';
+import {
   commitBackendOps,
   emptyManifest,
   readManifest,
@@ -283,13 +287,25 @@ function isNotFoundError(err: unknown): boolean {
 }
 
 /**
- * 给副本初始化加超时：远端请求本身不一定有 fetch 超时，一个不响应的后端会把
- * `Promise.all` 永久挂住（defer 模式下则让 `whenReplicasReady()` 永远不 resolve）。
- * 超时后记入 backendStates，其它副本照常建对。
+ * 单次远端请求（读 `group.json`、归属校验、读引导副本）的响应上限。
+ *
+ * 这类操作要么很快回、要么根本不会回 —— 固定上限是合理的。建实例不适用：
+ * 那一步会下载整个仓库的内容，用定长超时会把「慢但一直在推进」的后端判死。
  */
-const REPLICA_SETUP_TIMEOUT_MS = 15_000;
+const REMOTE_REQUEST_TIMEOUT_MS = 30_000;
 
-function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+/**
+ * 建实例的「无进展」判死时长：连续一分钟没有任何进展事件才认为真的坏了。
+ *
+ * 手机冷缓存 + 移动网络下，一个要预载几百个文件的 Gitee 仓库跑几分钟是正常的；
+ * 判据是「有没有动静」而不是「总共花了多久」（见 progress-watchdog.ts）。
+ */
+const REPLICA_IDLE_TIMEOUT_MS = 60_000;
+
+/** 建实例的总时长上限：仅作最终保护，正常走不到。 */
+const REPLICA_HARD_CAP_MS = 10 * 60_000;
+
+function withRequestTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`${what} 超时（${Math.round(ms / 1000)}s）`)), ms);
@@ -297,6 +313,44 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
   return Promise.race([promise, timeout]).finally(() => {
     if (timer !== undefined) clearTimeout(timer);
   });
+}
+
+/**
+ * 建一个副本后端实例：按「无进展」判死，并收掉判死之后才建出来的实例。
+ *
+ * 旧实现只做 `Promise.race`：超时后 `createBackend` 仍会跑完，返回的实例没人
+ * 持有也不会 dispose —— 手机上每重试一次就漏一个带完整缓存的 FS。
+ */
+async function createBackendWatched(
+  descriptor: Pick<BackendDescriptor, 'type' | 'options'>,
+  options: {
+    /** 报错前缀，例如「数据组后端 gitee 创建实例」。 */
+    what: string;
+    /** 旁路观察者：进度写进 backendStates，UI 能显示「预载 318/532」。 */
+    onProgress?: (info: BackendProgress) => void;
+  },
+): Promise<BackendInstance> {
+  return withProgressWatchdog<BackendInstance>(
+    (report, signal) => {
+      const created = createBackend(descriptor, { onProgress: report, signal });
+      void created.then(
+        (instance) => {
+          // 看门狗已经判死（signal aborted）→ 这个迟到实例必须销毁。
+          if (signal.aborted) {
+            void Promise.resolve((instance as any)?.dispose?.()).catch(() => { /* best effort */ });
+          }
+        },
+        () => { /* 创建自身失败，由下面的 await 传播 */ },
+      );
+      return created;
+    },
+    {
+      what: options.what,
+      idleMs: REPLICA_IDLE_TIMEOUT_MS,
+      hardCapMs: REPLICA_HARD_CAP_MS,
+      onProgress: options.onProgress,
+    },
+  );
 }
 
 /**
@@ -2087,6 +2141,20 @@ export class ConfigRepo implements IConfigRepo {
   }
 
   /**
+   * 记录一次建实例进展（供 UI 显示「预载 318/532」）。
+   *
+   * 只更新 progress 字段，不碰 pairId / error：建成功时随后的 `backendStates.set`
+   * 会整条覆盖，失败时会带上 error。判成功/失败的口径不受影响。
+   */
+  private recordBackendProgress(backendId: string, info: BackendProgress): void {
+    const current = this.backendStates.get(backendId) ?? { backendId };
+    this.backendStates.set(backendId, {
+      ...current,
+      progress: { ...info, at: Date.now() },
+    });
+  }
+
+  /**
    * Mirror per-pair `sync:error` into `getBackendSyncStates()`.
    *
    * `SyncEngine.syncAll()` catches per-pair exceptions and substitutes an empty
@@ -2570,9 +2638,17 @@ export class ConfigRepo implements IConfigRepo {
       try {
         // 共享池：admin 与各 app 的 repo 只要读的是同一条后端（type + 语义参数
         // 相同），就复用同一个实例 —— 树索引、内容缓存、commit 探测都只有一份。
-        const pending = acquireSharedBackend({ type: desc.type, options: await this.resolveConfigBackendOptions(desc) });
+        const pending = acquireSharedBackend(
+          { type: desc.type, options: await this.resolveConfigBackendOptions(desc) },
+          { onProgress: (info) => this.recordBackendProgress(desc.id, info) },
+        );
         try {
-          handle = await withTimeout(pending, REPLICA_SETUP_TIMEOUT_MS, `副本 ${desc.id} 创建实例`);
+          // 建实例按「无进展」判死：慢但一直在下载的仓库不再被定长超时判死。
+          handle = await withProgressWatchdog(() => pending, {
+            what: `副本 ${desc.id} 创建实例`,
+            idleMs: REPLICA_IDLE_TIMEOUT_MS,
+            hardCapMs: REPLICA_HARD_CAP_MS,
+          });
         } catch (err) {
           // 超时后实例可能还会建出来：等它出来再交还引用，避免从池里漏一条。
           void pending.then((late) => late.release()).catch(() => { /* 创建已失败 */ });
@@ -2582,9 +2658,9 @@ export class ConfigRepo implements IConfigRepo {
 
         // 同步边界：远端根属于另一个同步组时**不建同步对**（跨组永不同步）。
         const prefetched = prefetchedDescriptorFor(desc, prefetchedRemote);
-        const owner = await withTimeout(
+        const owner = await withRequestTimeout(
           this.bindBackendIdentity(instance, desc.id, prefetched),
-          REPLICA_SETUP_TIMEOUT_MS,
+          REMOTE_REQUEST_TIMEOUT_MS,
           `副本 ${desc.id} 归属校验`,
         );
         if (owner === 'conflict') {
@@ -4309,18 +4385,17 @@ export class ConfigRepo implements IConfigRepo {
     for (const desc of descriptors) {
       let inst: any;
       try {
-        inst = await withTimeout(
-          createBackend({ type: desc.type, options: await this.resolveConfigBackendOptions(desc) }),
-          REPLICA_SETUP_TIMEOUT_MS,
-          `配置组后端 ${desc.id} 创建实例`,
+        inst = await createBackendWatched(
+          { type: desc.type, options: await this.resolveConfigBackendOptions(desc) },
+          { what: `配置组后端 ${desc.id} 创建实例` },
         );
       } catch {
         continue;
       }
       try {
-        const remote = await withTimeout(
+        const remote = await withRequestTimeout(
           readGroupDescriptorStrict(inst),
-          REPLICA_SETUP_TIMEOUT_MS,
+          REMOTE_REQUEST_TIMEOUT_MS,
           `配置组后端 ${desc.id} 读 group.json`,
         );
         // 读到了（哪怕是空仓库 / 别的组）：算「可读」，与「读不到」区分开。
@@ -4997,9 +5072,9 @@ export class ConfigRepo implements IConfigRepo {
       options: await this.resolveDataBackendOptionsForRead(desc),
     });
     try {
-      return await withTimeout(
+      return await withRequestTimeout(
         readGroupDescriptorStrict(own as any),
-        REPLICA_SETUP_TIMEOUT_MS,
+        REMOTE_REQUEST_TIMEOUT_MS,
         `数据组后端 ${desc.id} 读 group.json`,
       );
     } finally {
@@ -5079,13 +5154,12 @@ export class ConfigRepo implements IConfigRepo {
       if (backend.type === localPrimaryType('data')) continue; // 本地存储没有远端根
       let instance: BackendInstance;
       try {
-        instance = await withTimeout(
-          createBackend({
+        instance = await createBackendWatched(
+          {
             type: backend.type,
             options: await this.resolveDataBackendOptionsForRead(backend),
-          }),
-          REPLICA_SETUP_TIMEOUT_MS,
-          `数据组后端 ${backend.id} 创建实例（归属探测）`,
+          },
+          { what: `数据组后端 ${backend.id} 创建实例（归属探测）` },
         );
       } catch (err) {
         // 实例都建不出来（类型未注册 / 参数不全）：组照旧可以保存，init() 会把
@@ -5835,9 +5909,9 @@ export class ConfigRepo implements IConfigRepo {
         let remote: any;
         let remoteBackends: AppDataBackendDescriptor[] = [];
         try {
-          const raw = await withTimeout(
+          const raw = await withRequestTimeout(
             replica.instance.readFile(descPath),
-            REPLICA_SETUP_TIMEOUT_MS,
+            REMOTE_REQUEST_TIMEOUT_MS,
             `${replicaId} 读取引导副本`,
           );
           remote = JSON.parse(new TextDecoder().decode(toUint8Array(raw)));
@@ -7080,17 +7154,19 @@ class AppDataGroupImpl implements AppDataGroup {
         // credentialMode=config 的后端描述符不含账号：连接前从配置同步组现取
         // （解析结果只在内存里，绝不回写描述符）。
         const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
-        instance = await withTimeout(
-          createBackend({ type: desc.type, options: runtimeOptions }),
-          REPLICA_SETUP_TIMEOUT_MS,
-          `数据组后端 ${desc.id} 创建实例`,
+        instance = await createBackendWatched(
+          { type: desc.type, options: runtimeOptions },
+          {
+            what: `数据组后端 ${desc.id} 创建实例`,
+            onProgress: (info) => this.recordBackendProgress(desc.id, info),
+          },
         );
         let remote: GroupDescriptor | null = null;
         let readError: string | undefined;
         try {
-          remote = await withTimeout(
+          remote = await withRequestTimeout(
             readGroupDescriptorStrict(instance),
-            REPLICA_SETUP_TIMEOUT_MS,
+            REMOTE_REQUEST_TIMEOUT_MS,
             `数据组后端 ${desc.id} 读 group.json`,
           );
         } catch (err) {
@@ -7230,6 +7306,18 @@ class AppDataGroupImpl implements AppDataGroup {
 
   getBackendSyncStates(): Map<string, BackendSyncState> {
     return new Map(this.backendStates);
+  }
+
+  /**
+   * 记录一次建实例进展（供 UI 显示「预载 318/532」/「拉取远端树」）。
+   * 只写 progress，不动 pairId / error（见 ConfigRepo.recordBackendProgress）。
+   */
+  private recordBackendProgress(backendId: string, info: BackendProgress): void {
+    const current = this.backendStates.get(backendId) ?? { backendId };
+    this.backendStates.set(backendId, {
+      ...current,
+      progress: { ...info, at: Date.now() },
+    });
   }
 
   /** Mirror per-pair `sync:error` into `getBackendSyncStates()` (see ConfigRepo). */
@@ -7901,10 +7989,12 @@ class AppDataGroupImpl implements AppDataGroup {
     let instance: any;
     try {
       const runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
-      instance = await withTimeout(
-        createBackend({ type: desc.type, options: runtimeOptions }),
-        REPLICA_SETUP_TIMEOUT_MS,
-        `数据组后端 ${desc.id} 创建实例`,
+      instance = await createBackendWatched(
+        { type: desc.type, options: runtimeOptions },
+        {
+          what: `数据组后端 ${desc.id} 创建实例`,
+          onProgress: (info) => this.recordBackendProgress(desc.id, info),
+        },
       );
       const owned = await this.checkBackendOwnership(
         instance, desc.id, undefined, undefined, desc.accessMode === 'ro',

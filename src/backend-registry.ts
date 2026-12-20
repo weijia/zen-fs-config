@@ -18,6 +18,7 @@
  */
 
 import type { BackendDescriptor } from './types';
+import type { BackendCreateContext } from './progress-watchdog';
 import { withAllocId } from './idb-alloc';
 import { traceWrite } from './write-trace';
 
@@ -27,6 +28,7 @@ import { traceWrite } from './write-trace';
 
 export type BackendFactory = (
   options: Record<string, unknown>,
+  ctx?: BackendCreateContext,
 ) => Promise<BackendInstance>;
 
 /**
@@ -173,6 +175,7 @@ export function unregisterBackend(type: string): boolean {
 
 export async function createBackend(
   descriptor: Pick<BackendDescriptor, 'type' | 'options'>,
+  ctx?: BackendCreateContext,
 ): Promise<BackendInstance> {
   traceCreateBackend(descriptor.type, descriptor.options);
   const factory = registry.get(descriptor.type);
@@ -183,7 +186,7 @@ export async function createBackend(
       `Use registerBackend() to register a custom backend.`,
     );
   }
-  return factory(descriptor.options);
+  return factory(descriptor.options, ctx);
 }
 
 /** Records backend creation attempts on `globalThis.__zenfsBackendTrace` (diagnostics only). */
@@ -785,7 +788,7 @@ export const GITHUB_BACKEND_METADATA: BackendMetadata = {
 export function registerGithubBackend(
   getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-github'),
 ): void {
-  registerBackend('GitHub', async (options) => {
+  registerBackend('GitHub', async (options, ctx) => {
     const _gh = await loadOptionalModule('zen-fs-github', getModule);
     const Github = _gh?.Github ?? _gh?.default;
     if (typeof Github !== 'function') {
@@ -801,6 +804,9 @@ export function registerGithubBackend(
       repo: options.repo,
       branch: options.branch,
       baseUrl: options.baseUrl || undefined,
+      // 建实例期间上报进展（可选；后端不认识就忽略），无进展看门狗据此判活。
+      onProgress: ctx?.onProgress,
+      signal: ctx?.signal,
     });
 
     // shouldSync: detect remote changes via Git tree SHA (cross-session cached)
@@ -856,7 +862,7 @@ export const GITEE_BACKEND_METADATA: BackendMetadata = {
 export function registerGiteeBackend(
   getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-gitee'),
 ): void {
-  registerBackend('Gitee', async (options) => {
+  registerBackend('Gitee', async (options, ctx) => {
     const _gt = await loadOptionalModule('zen-fs-gitee', getModule);
     const Gitee = _gt?.Gitee ?? _gt?.default;
     // zen-fs-gitee 的 Gitee 导出是「后端描述符对象」(含 name/options/isAvailable/create)，
@@ -880,6 +886,10 @@ export function registerGiteeBackend(
       // zen-fs-gitee ≥1.3.3：writeFile 一次 updateFile/createFile 写全量（契约 §3.1），
       // 因此可以透传，不必让适配器用 unlink+createFile+write 合成。
       writeFileReplaces: true,
+      // 建实例期间上报进展（init / preloadContents 逐文件），无进展看门狗据此判活：
+      // 慢但一直在下载的仓库不会再被定长超时判死。
+      onProgress: ctx?.onProgress,
+      signal: ctx?.signal,
     });
   }, GITEE_BACKEND_METADATA);
 }
@@ -954,7 +964,9 @@ export const REMOTESTORAGE_BACKEND_METADATA: BackendMetadata = {
 export function registerRemoteStorageBackend(
   getModule: BackendModuleLoader = () => importOptionalBackend('zen-fs-remotestoragejs'),
 ): void {
-  registerBackend('RemoteStorage', async (options) => {
+  // RemoteStorage 建实例只有一次 WebFinger/握手，没有可上报的细粒度进展，
+  // 因此忽略 ctx（看门狗对它就退化成「一个请求的响应时间」）。
+  registerBackend('RemoteStorage', async (options, _ctx) => {
     const _rs = await loadOptionalModule('zen-fs-remotestoragejs', getModule);
     const RemoteStorageFileSystem =
       _rs?.RemoteStorageFileSystem ??

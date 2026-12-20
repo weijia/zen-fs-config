@@ -20,6 +20,7 @@
  */
 
 import { createBackend } from './backend-registry';
+import type { BackendProgress } from './progress-watchdog';
 import { fnv1a64, stableStringify } from './backend-key';
 import { createLogger } from './logger';
 
@@ -59,6 +60,11 @@ interface PoolEntry {
   refs: number;
   promise: Promise<any>;
   instance?: any;
+  /**
+   * 建实例期间的进展订阅者：正在等这个实例的每个 acquire 都收一份。
+   * 建完后清空（之后的实例不再有「进展」这回事）。
+   */
+  listeners: Set<(info: BackendProgress) => void>;
 }
 
 const pool = new Map<string, PoolEntry>();
@@ -86,8 +92,14 @@ export function backendPoolKey(desc: PoolDescriptor): string {
 /**
  * 取得一个共享的后端实例（没有就创建）。调用方必须在用完后 `release()`，
  * 通常是 repo / 同步组销毁、或摘掉这个副本的时候。
+ *
+ * `options.onProgress` 会收到建实例期间的进展事件（池内同一实例的多个等待者
+ * 各收一份）：无进展看门狗靠它判断「还在推进」。
  */
-export async function acquireSharedBackend(desc: PoolDescriptor): Promise<SharedBackendHandle> {
+export async function acquireSharedBackend(
+  desc: PoolDescriptor,
+  options?: { onProgress?: (info: BackendProgress) => void },
+): Promise<SharedBackendHandle> {
   const key = backendPoolKey(desc);
   let entry = pool.get(key);
   const reused = !!entry;
@@ -98,15 +110,31 @@ export async function acquireSharedBackend(desc: PoolDescriptor): Promise<Shared
       refs: 0,
       // 先占位再赋值：并发第二个 acquire 拿到的是同一个 Promise。
       promise: Promise.resolve(null),
+      listeners: new Set(),
     };
     created.promise = (async () => {
       try {
-        const instance = await createBackend({ type: desc.type, options: desc.options ?? {} });
+        const instance = await createBackend(
+          { type: desc.type, options: desc.options ?? {} },
+          {
+            onProgress: (info) => {
+              for (const listener of Array.from(created.listeners)) {
+                try {
+                  listener(info);
+                } catch {
+                  /* 单个订阅者出错不影响创建 */
+                }
+              }
+            },
+          },
+        );
         created.instance = instance;
+        created.listeners.clear();
         log(`[pool] created ${key}`);
         return instance;
       } catch (err) {
         // 创建失败不留空壳：下一个 acquire 重新尝试。
+        created.listeners.clear();
         if (pool.get(key) === created) pool.delete(key);
         throw err;
       }
@@ -117,12 +145,15 @@ export async function acquireSharedBackend(desc: PoolDescriptor): Promise<Shared
 
   const captured = entry;
   captured.refs += 1;
+  const listener = options?.onProgress;
+  if (listener) captured.listeners.add(listener);
 
   let instance: any;
   try {
     instance = await captured.promise;
   } catch (err) {
     // 失败的那次不占引用。
+    if (listener) captured.listeners.delete(listener);
     captured.refs = Math.max(0, captured.refs - 1);
     throw err;
   }
@@ -135,6 +166,7 @@ export async function acquireSharedBackend(desc: PoolDescriptor): Promise<Shared
     release: async () => {
       if (released) return;
       released = true;
+      if (listener) captured.listeners.delete(listener);
       captured.refs = Math.max(0, captured.refs - 1);
       if (captured.refs > 0) {
         log(`[pool] release ${key} → refs=${captured.refs}`);

@@ -127,6 +127,13 @@ export {
 } from './backend-pool';
 export type { PoolDescriptor, SharedBackendHandle } from './backend-pool';
 export {
+  withProgressWatchdog,
+  describeProgress,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_HARD_CAP_MS,
+} from './progress-watchdog';
+export type { BackendProgress, BackendProgressPhase, BackendCreateContext } from './progress-watchdog';
+export {
   MANIFEST_PATH,
   MANIFEST_VERSION,
   ManifestConflictError,
