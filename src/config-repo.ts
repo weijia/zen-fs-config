@@ -47,7 +47,7 @@ import { createSerializerChain, configKeyToFilePath } from './serializer';
 import { createChrootFS } from './context-fs';
 import type { PathAwareSerializer } from './serializer';
 import { backendToSyncableFS } from './adapters';
-import { backendSupportsAccessMode, createBackend, mergeAccountFields, stripAccountFields, getAccountFields, getBackendMetadata, type BackendInstance } from './backend-registry';
+import { backendSupportsAccessMode, createBackend, mergeAccountFields, stripAccountFields, getAccountFields, getBackendMetadata, getSecretFields, type BackendInstance } from './backend-registry';
 import { resolveLocalPrimary, localPrimaryType } from './folder-backend';
 import {
   LocalStorageUnavailableError,
@@ -163,7 +163,7 @@ import {
 } from './canonical-json';
 import { acquireSharedBackend, type SharedBackendHandle } from './backend-pool';
 import { dualWriteSecretOptions, resolveSecretOptions, type SecretFallbackRecord, type SecretResolveDeps, type VaultCommitOutcome } from './secret-resolve';
-import { vaultPaths, secretEntryName, secretReasonFromError, type SecretFallbackState, type SecretResolution, type SecretStore } from './secret-store';
+import { vaultPaths, secretEntryName, secretReasonFromError, parseSecretRef, type SecretFallbackState, type SecretResolution, type SecretStore } from './secret-store';
 import { writeVaultToTargets, type VaultFsTarget } from './vault-sync';
 import type {
   TombstoneType,
@@ -3801,9 +3801,44 @@ export class ConfigRepo implements IConfigRepo {
     }
   }
 
+  /**
+   * 描述符上的 ref 在本机库里能不能兑现（条目存在且能读到）。
+   *
+   * 用来区分开关关着时的两种 ref：
+   * - 本机自己迁过、库里还有条目 → 继续走库（附录 B · S37）；
+   * - 别的设备同步来的、本机库里没有 → 忽略 ref、用明文 + `unexpected-ref`（S32）。
+   */
+  private async secretEntryAvailable(rawRef: unknown): Promise<boolean> {
+    if (!this.secretStore) return false;
+    const ref = parseSecretRef(rawRef);
+    if (!ref) return false;
+    try {
+      return (await this.secretStore.getEntry(ref.entry)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   /** 解析一个配置组后端的密钥字段（未启用时原样返回 `desc.options`）。 */
   private async resolveConfigBackendOptions(desc: BackendDescriptor): Promise<Record<string, unknown>> {
-    if (!(await this.isSecretStoreActive())) return desc.options;
+    if (!(await this.isSecretStoreActive())) {
+      if (desc.secretRef === undefined || desc.secretRef === null) return desc.options;
+      // 开关关着但有 ref：只有「本机库里确实有这条」才继续走库（关开关不改变已有 ref 的语义），
+      // 否则就是别的设备迁过、本机没有 —— 一条都不读，继续用明文，只留 `unexpected-ref`。
+      if (!(await this.secretEntryAvailable(desc.secretRef))) {
+        for (const field of getSecretFields(desc.type)) {
+          const value = desc.options?.[field];
+          if (value === undefined || value === null) continue;
+          this.recordSecretFallback({
+            backendId: desc.id,
+            field,
+            reason: 'unexpected-ref',
+            timestamp: Date.now(),
+          });
+        }
+        return desc.options;
+      }
+    }
     const result = await resolveSecretOptions(this.secretDeps(), desc);
     for (const resolution of result.resolutions) {
       this.secretResolutions.set(`${resolution.backendId}:${resolution.field}`, resolution);
@@ -3824,7 +3859,26 @@ export class ConfigRepo implements IConfigRepo {
     groupId?: string,
     stateSink?: (record: SecretFallbackRecord) => void,
   ): Promise<Record<string, unknown>> {
-    if (!this.secretStore) return desc.options;
+    if (!this.secretStore) {
+      // S32（数据组侧）：宿主没注入 provider，但描述符带着别的设备写下的 `secretRef`。
+      // 不读库、照常用明文，只留 `unexpected-ref` 告警，免得「装了 provider 的机器改过」
+      // 就让没装的机器连不上。
+      if (desc.secretRef !== undefined && desc.secretRef !== null) {
+        for (const field of getSecretFields(desc.type)) {
+          const value = (desc.options ?? {})[field];
+          if (value === undefined || value === null) continue;
+          const record: SecretFallbackRecord = {
+            backendId: desc.id,
+            field,
+            reason: 'unexpected-ref',
+            timestamp: Date.now(),
+          };
+          this.recordDataSecretFallback(groupId ?? 'unknown', record);
+          stateSink?.(record);
+        }
+      }
+      return desc.options;
+    }
     if (desc.secretRef === undefined || desc.secretRef === null) return desc.options;
     const deps: SecretResolveDeps = {
       ...this.secretDeps(),

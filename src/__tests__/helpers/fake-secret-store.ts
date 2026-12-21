@@ -15,6 +15,8 @@ export interface FakeSecretStore extends SecretStore {
   raw(): Map<string, { fields: Record<string, string>; updatedAt: number; deletedAt?: number }>;
   /** 导出次数（断言幂等：没改就不该导出）。 */
   exportCount(): number;
+  /** `getEntry` 调用次数（断言「关着开关时真的没读库」）。 */
+  getCount(): number;
 }
 
 export interface FakeSecretStoreOptions {
@@ -37,6 +39,7 @@ export function createFakeSecretStore(options: FakeSecretStoreOptions = {}): Fak
   const nextStamp = (): number => (options.now ? options.now() : (clock += 1));
   let dirty = false;
   let exports = 0;
+  let gets = 0;
 
   for (const [name, fields] of Object.entries(options.entries ?? {})) {
     map.set(name, { fields: { ...fields }, updatedAt: nextStamp() });
@@ -51,6 +54,7 @@ export function createFakeSecretStore(options: FakeSecretStoreOptions = {}): Fak
 
   const store: FakeSecretStore = {
     async getEntry(name: string): Promise<SecretStoreEntry | null> {
+      gets += 1;
       fail(options.throwOnGet);
       const entry = map.get(name);
       return entry ? { fields: { ...entry.fields }, updatedAt: entry.updatedAt } : null;
@@ -100,6 +104,9 @@ export function createFakeSecretStore(options: FakeSecretStoreOptions = {}): Fak
     },
     exportCount() {
       return exports;
+    },
+    getCount() {
+      return gets;
     },
   };
 
