@@ -2164,6 +2164,21 @@ export class ConfigRepo implements IConfigRepo {
    * invalid credentials".
    */
   private trackSyncErrors(backendId: string, pairId: string): void {
+    this.syncEngine.on(pairId, 'sync:progress', (event) => {
+      const progress = event.progress;
+      if (!progress) return;
+      const current = this.backendStates.get(backendId) ?? { backendId };
+      this.backendStates.set(backendId, { ...current, backendId, pairId, syncProgress: progress });
+      this.emitSyncEvent({
+        type: 'sync:progress',
+        groupKind: 'config',
+        groupId: this.groupId,
+        backendId,
+        pairId,
+        timestamp: event.timestamp ?? Date.now(),
+        progress,
+      });
+    });
     this.syncEngine.on(pairId, 'sync:error', (event) => {
       const error = event.error;
       const message = error instanceof Error ? error.message : String(error ?? 'sync failed');
@@ -2187,7 +2202,12 @@ export class ConfigRepo implements IConfigRepo {
     });
     this.syncEngine.on(pairId, 'sync:end', (event) => {
       const current = this.backendStates.get(backendId);
-      if (current?.error) this.backendStates.set(backendId, { backendId, pairId });
+      if (current?.error) {
+        this.backendStates.set(backendId, { backendId, pairId });
+      } else if (current?.syncProgress) {
+        const { syncProgress: _done, ...rest } = current;
+        this.backendStates.set(backendId, rest);
+      }
       this.emitSyncEvent({
         type: 'sync:end',
         groupKind: 'config',
@@ -7350,6 +7370,22 @@ class AppDataGroupImpl implements AppDataGroup {
         conflict: event.conflict,
       });
     });
+    this.syncEngine.on(pairId, 'sync:progress', (event) => {
+      const progress = event.progress;
+      if (!progress) return;
+      // 存一份给「轮询型」消费方（getBackendSyncStates），同时按事件推给订阅方。
+      const current = this.backendStates.get(backendId) ?? { backendId };
+      this.backendStates.set(backendId, { ...current, backendId, pairId, syncProgress: progress });
+      this.emitSyncEvent({
+        type: 'sync:progress',
+        groupKind: 'data',
+        groupId: this.groupId,
+        backendId,
+        pairId,
+        timestamp: event.timestamp ?? Date.now(),
+        progress,
+      });
+    });
     this.syncEngine.on(pairId, 'sync:error', (event) => {
       const error = event.error;
       const message = error instanceof Error ? error.message : String(error ?? 'sync failed');
@@ -7373,7 +7409,13 @@ class AppDataGroupImpl implements AppDataGroup {
     });
     this.syncEngine.on(pairId, 'sync:end', (event) => {
       const current = this.backendStates.get(backendId);
-      if (current?.error) this.backendStates.set(backendId, { backendId, pairId });
+      if (current?.error) {
+        this.backendStates.set(backendId, { backendId, pairId });
+      } else if (current?.syncProgress) {
+        // 本轮结束：清掉逐条目进度，避免 UI 停在最后那个 N/M。
+        const { syncProgress: _done, ...rest } = current;
+        this.backendStates.set(backendId, rest);
+      }
       this.emitSyncEvent({
         type: 'sync:end',
         groupKind: 'data',

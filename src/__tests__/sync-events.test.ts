@@ -98,4 +98,44 @@ describe('onSyncEvent', () => {
 
     await result.repo!.dispose();
   });
+
+  it('数据组：透传 sync:progress（backendId / processed / total），结束后从 backendStates 清掉', async () => {
+    const result = await connect(`evt-c-${Date.now()}`, {
+      groupType: 'config-sync',
+      folderPath: tmpDir('c'),
+      nodeId: 'n',
+    });
+
+    const group = await result.repo!.createAppDataGroup('dg2', [
+      { id: 'dg2-backend', type: 'EvtPlain', options: {} },
+    ]);
+
+    const events: SyncGroupSyncEvent[] = [];
+    (group as any).onSyncEvent((e: SyncGroupSyncEvent) => events.push(e));
+    // 两个文件 → 一次 flush 里应当能观测到「处理到第 N 个」的进度
+    await group.fs.promises.writeFile('/a.txt', 'hello');
+    await group.fs.promises.writeFile('/b.txt', 'world');
+    await group.flush();
+
+    const progress = events.filter((e) => e.type === 'sync:progress');
+    expect(progress.length).toBeGreaterThan(0);
+    // 事件必须带 enough 信息让调用方按后端分组渲染
+    const apply = progress.filter((e) => e.progress?.phase === 'apply');
+    expect(apply.length).toBeGreaterThan(0);
+    const last = apply[apply.length - 1];
+    expect(last.groupKind).toBe('data');
+    expect(last.groupId).toBe('dg2');
+    expect(last.backendId).toBe('dg2-backend');
+    expect(last.pairId).toBeTruthy();
+    expect(last.progress?.total).toBeGreaterThan(0);
+    // 最后一条 apply 必须走满，否则 UI 的进度条永远差一格
+    expect(last.progress?.processed).toBe(last.progress?.total);
+
+    // 轮询型消费方（getBackendSyncStates）在结束后不应再看到残值
+    const states = (group as any).getBackendSyncStates();
+    const state = states?.get('dg2-backend');
+    expect(state?.syncProgress).toBeUndefined();
+
+    await result.repo!.dispose();
+  });
 });

@@ -4,7 +4,7 @@
  * All public types for the configuration management library.
  */
 
-import type { SyncResult, SyncPairStatus, ConflictStrategy } from 'zen-fs-sync';
+import type { SyncResult, SyncPairStatus, ConflictStrategy, SyncProgress } from 'zen-fs-sync';
 import type { MtimePurgeResult } from './mtime-cleanup';
 import type { KeepPurgeResult } from './keep-cleanup';
 import type { VersionMigrationCursor, VersionMigrationMarker } from './version-migration';
@@ -537,6 +537,14 @@ export interface BackendSyncState {
    * 而判死口径是「连续 N 秒没有新进展」，不是总耗时。
    */
   progress?: BackendProgress & { at: number };
+  /**
+   * 本后端「这一轮同步正在处理到第几个文件」（需要 zen-fs-sync ≥ 0.4.25）。
+   *
+   * 与上面的 `progress`（建实例阶段：读本地缓存 / 拉取远端树 / 预载 N/M）
+   * 是两件事，刻意分开存，免得 UI 把「预载 318/532」和「同步 12/40 文件」
+   * 混成同一句文案。同步结束/失败后由库清掉。
+   */
+  syncProgress?: SyncProgress;
 }
 
 /**
@@ -558,8 +566,8 @@ export interface CredentialStalenessEntry {
  */
 export interface SyncGroupSyncEvent {
   /**
-   * `sync:progress` 由未来的 zen-fs-sync 逐文件进度回调提供；当前上游没有，
-   * 库不会伪造这个事件。
+   * `sync:progress` 由 `zen-fs-sync` ≥ 0.4.25 的逐条目进度提供（`progress` 字段）；
+   * 老版本上游不发这个事件，所以调用方仍要把它当成「可能永远不出现」。
    *
    * `secret:fallback` 不属于任何同步对：它是「这次读取某段凭据回退到了明文」，
    * 同一 `backendId + field + reason` 只在首次出现时发一次（不逐轮刷屏）。
@@ -587,15 +595,10 @@ export interface SyncGroupSyncEvent {
     source: 'inline';
   };
   /**
-   * 逐文件进度。上游 `zen-fs-sync` 尚未提供，保留字段供后续透传。
-   * 调用方不能假设它一定存在，也不能据此伪造百分比。
+   * 逐条目进度。上游 `zen-fs-sync` ≥ 0.4.25 才有；调用方不能假设它一定存在，
+   * 也不能在拿不到时伪造百分比。
    */
-  progress?: {
-    processed: number;
-    total?: number;
-    currentPath?: string;
-    phase?: string;
-  };
+  progress?: SyncProgress;
   /** `conflict` 时的上游冲突详情。 */
   conflict?: unknown;
 }
