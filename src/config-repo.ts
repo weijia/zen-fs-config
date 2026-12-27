@@ -2168,7 +2168,13 @@ export class ConfigRepo implements IConfigRepo {
       const progress = event.progress;
       if (!progress) return;
       const current = this.backendStates.get(backendId) ?? { backendId };
-      this.backendStates.set(backendId, { ...current, backendId, pairId, syncProgress: progress });
+      this.backendStates.set(backendId, {
+        ...current,
+        backendId,
+        pairId,
+        // `at` 用收报时刻：UI 靠它算「多久没有新条目」与速率，不另外自采时间。
+        syncProgress: { ...progress, at: Date.now() },
+      });
       this.emitSyncEvent({
         type: 'sync:progress',
         groupKind: 'config',
@@ -7375,7 +7381,12 @@ class AppDataGroupImpl implements AppDataGroup {
       if (!progress) return;
       // 存一份给「轮询型」消费方（getBackendSyncStates），同时按事件推给订阅方。
       const current = this.backendStates.get(backendId) ?? { backendId };
-      this.backendStates.set(backendId, { ...current, backendId, pairId, syncProgress: progress });
+      this.backendStates.set(backendId, {
+        ...current,
+        backendId,
+        pairId,
+        syncProgress: { ...progress, at: Date.now() },
+      });
       this.emitSyncEvent({
         type: 'sync:progress',
         groupKind: 'data',

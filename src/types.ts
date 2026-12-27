@@ -543,8 +543,11 @@ export interface BackendSyncState {
    * 与上面的 `progress`（建实例阶段：读本地缓存 / 拉取远端树 / 预载 N/M）
    * 是两件事，刻意分开存，免得 UI 把「预载 318/532」和「同步 12/40 文件」
    * 混成同一句文案。同步结束/失败后由库清掉。
+   *
+   * `at` 是这条进度被记下的时刻（收报时间），和 `progress.at` 同一个口径：
+   * 上层用它算「多久没有新条目」和速率，不必自己再存一份采样时间。
    */
-  syncProgress?: SyncProgress;
+  syncProgress?: SyncProgress & { at?: number };
 }
 
 /**
