@@ -508,11 +508,38 @@ export interface ConfigSyncGroupDescriptor {
   name?: string;
 }
 
+/**
+ * 「元数据落地」的状态：后端加上之后那一轮首同步（拉远端清单 + 推本地文件）。
+ *
+ * `addBackend()` 不再等这轮同步跑完（上千文件的仓库可以跑上千秒），而是立刻
+ * 返回，把结果用这个状态位 + `backend:ready` 事件告知：
+ *  - 事件：`onSyncEvent()` 里 `type === 'backend:ready'`，一次性的，只在
+ *    首同步结束（成功或失败）时发一次；
+ *  - 状态位：`getBackendSyncStates()` 里 `firstSync`，给晚订阅/轮询型消费方。
+ *
+ * 两个通道说同一件事，以状态位为准（事件可能在你订阅之前就发完了）。
+ */
+export interface BackendFirstSyncState {
+  state: 'pending' | 'done' | 'error';
+  /** 首同步开始的时刻（收报时间，毫秒）。 */
+  startedAt: number;
+  /** 结束时刻；`pending` 时没有。 */
+  finishedAt?: number;
+  /** `error` 时的错误消息。 */
+  message?: string;
+}
+
 /** Per-backend sync state of a group. */
 export interface BackendSyncState {
   backendId: string;
   /** Pair id when the backend instance was created and paired successfully. */
   pairId?: string;
+  /**
+   * 首轮同步（元数据落地）的状态；见 `BackendFirstSyncState`。
+   *
+   * 只在这个后端被「新加/重建」后出现，普通轮询同步不写它。
+   */
+  firstSync?: BackendFirstSyncState;
   /**
    * Present when this descriptor could not be connected (e.g. a required
    * option is missing), so no sync pair exists for it.
@@ -572,10 +599,15 @@ export interface SyncGroupSyncEvent {
    * `sync:progress` 由 `zen-fs-sync` ≥ 0.4.25 的逐条目进度提供（`progress` 字段）；
    * 老版本上游不发这个事件，所以调用方仍要把它当成「可能永远不出现」。
    *
+   * `backend:ready` 不属于某一轮同步：它是「这个后端新加之后的首轮同步已经
+   * 结束（成功或失败）」，即元数据已经落地。每个后端只发一次，`firstSync`
+   * 带状态（**以 `getBackendSyncStates().firstSync` 为准**，事件可能发在你
+   * 订阅之前）。
+   *
    * `secret:fallback` 不属于任何同步对：它是「这次读取某段凭据回退到了明文」，
    * 同一 `backendId + field + reason` 只在首次出现时发一次（不逐轮刷屏）。
    */
-  type: 'sync:start' | 'sync:progress' | 'sync:end' | 'sync:error' | 'conflict' | 'secret:fallback';
+  type: 'sync:start' | 'sync:progress' | 'sync:end' | 'sync:error' | 'conflict' | 'backend:ready' | 'secret:fallback';
   /** 事件所属组的类型。 */
   groupKind: SyncGroupKind;
   /** 配置组固定为 `config`；数据组为其 groupId。 */
@@ -604,6 +636,8 @@ export interface SyncGroupSyncEvent {
   progress?: SyncProgress;
   /** `conflict` 时的上游冲突详情。 */
   conflict?: unknown;
+  /** `backend:ready` 时的首同步状态（与 `getBackendSyncStates().firstSync` 同源）。 */
+  firstSync?: BackendFirstSyncState;
 }
 
 
@@ -875,6 +909,11 @@ export interface SyncGroupHandle {
   dispose(): Promise<void>;
 
   // --- backend management ---
+  /**
+   * 加一个后端。**不等首轮同步跑完**（可能上千秒）：返回即表示描述符、实例、
+   * 同步对都就绪，元数据是否已落地看 `getBackendSyncStates()[id].firstSync`
+   * 或 `backend:ready` 事件；要等就用 `waitForBackendsReady(id)`。
+   */
   addBackend(
     id: string,
     type: string,
@@ -882,6 +921,11 @@ export interface SyncGroupHandle {
     description?: string,
     credential?: BackendCredentialRef,
   ): Promise<void>;
+  /**
+   * 等首轮同步（元数据落地）结束；`id` 省略就等全部在跑的。永不 reject。
+   * 可选：老版本实现没有这个方法。
+   */
+  waitForBackendsReady?(id?: string): Promise<BackendFirstSyncState[]>;
   removeBackend(id: string): Promise<void>;
   /**
    * 暂停 / 恢复某个后端在本机的同步。
@@ -1197,6 +1241,12 @@ export interface IConfigRepo {
     description?: string,
     credential?: BackendCredentialRef,
   ): Promise<void>;
+
+  /**
+   * 等首轮同步（元数据落地）结束；`id` 省略就等全部在跑的。永不 reject。
+   * 可选方法：老版本实现没有。
+   */
+  waitForBackendsReady?(id?: string): Promise<BackendFirstSyncState[]>;
 
   /**
    * Dynamically remove a replica backend.

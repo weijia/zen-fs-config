@@ -31,6 +31,7 @@ import type {
   AppDataGroup,
   ConfigSyncGroupDescriptor,
   BackendSyncState,
+  BackendFirstSyncState,
   CacheOptions,
   BackendConflictInfo,
   BackendConflictResolution,
@@ -772,6 +773,16 @@ export class ConfigRepo implements IConfigRepo {
   private initialSyncPromise: Promise<void> | null = null;
 
   /**
+   * 在跑的后端「首轮同步」（元数据落地），按 backendId 索引。
+   *
+   * addBackend() 不再等首同步跑完：上千文件的仓库要跑上千秒，把用户对话框
+   * 卡在那儿没有意义。任务本身在后台跑，结果写进 `backendStates[id].firstSync`
+   * 并发一次 `backend:ready`；`flush()` 前会等这些任务，避免同一个 pair 被
+   * 并发 sync（pair.sync() 撞上「正在同步」会直接返回上一轮结果）。
+   */
+  private pendingFirstSyncs = new Map<string, Promise<BackendFirstSyncState>>();
+
+  /**
    * 在途的冲突归档。冲突是同步过程中通过事件抛出来的，归档本身是异步副作用；
    * 不登记的话 `flush()` 返回时归档可能还没落盘（`listConflicts()` 直接读不到）。
    */
@@ -1016,6 +1027,10 @@ export class ConfigRepo implements IConfigRepo {
     if (this.initialSyncPromise) {
       await this.initialSyncPromise;
       this.initialSyncPromise = null;
+    }
+    // 单个后端在后头跑的首轮同步也占着同一个 pair，先等它们收尾。
+    if (this.pendingFirstSyncs.size > 0) {
+      await Promise.allSettled([...this.pendingFirstSyncs.values()]);
     }
     // 0. 先把远端墓碑合并进来（无节流）：priority 高于「本地有什么」。
     try {
@@ -4088,12 +4103,82 @@ export class ConfigRepo implements IConfigRepo {
 
     log.log(`[ConfigRepo] addBackend: ${id} (${type}) added, sync pair=${pair.pairId}`);
 
-    // Trigger initial sync FIRST (pulls remote-only files, pushes local files).
-    // Then start watching. If we watch before syncing, buildInitialSnapshots()
-    // caches a merged snapshot without copying, causing syncAll() to skip.
-    await this.syncMetaToReplicas();
-    this.syncEngine.watch(pair.pairId);
+    // 首轮同步（拉远端清单 + 推本地文件）改为后台跑：addBackend() 立刻返回，
+    // 结果用 `backendStates[id].firstSync` + 一次 `backend:ready` 事件告知。
+    // 仍然「先同步、后 watch」——watch 的初始快照会把首同步跳掉。
+    this.startBackendFirstSync(id, pair.pairId);
     return pair.pairId;
+  }
+
+  /**
+   * 在后台跑「这个后端的首轮同步」，并把结果写进状态位 + 发一次 `backend:ready`。
+   *
+   * 只同步这一对（不是整个 repo），因为新后端要的就是把它自己的清单拉下来、
+   * 把本地文件推上去；别的 pair 由它们自己的轮询管。
+   *
+   * 永不 reject：失败也是「这一轮结束了」，UI 看 `firstSync.state === 'error'`。
+   */
+  startBackendFirstSync(backendId: string, pairId: string): Promise<BackendFirstSyncState> {
+    const startedAt = Date.now();
+    this.writeFirstSyncState(backendId, { state: 'pending', startedAt });
+    const run = (async (): Promise<BackendFirstSyncState> => {
+      let state: BackendFirstSyncState;
+      try {
+        await this.syncEngine.sync(pairId);
+        state = { state: 'done', startedAt, finishedAt: Date.now() };
+        log.log(`[ConfigRepo] first sync done for ${backendId} (${Date.now() - startedAt}ms)`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn(`[ConfigRepo] first sync failed for ${backendId}:`, err);
+        state = { state: 'error', startedAt, finishedAt: Date.now(), message };
+      }
+      // watch 必须打开：旧实现里首同步一抛错就连 watch 一起跳过，那个后端就
+      // 再也不会自己同步了。这里失败也只当「这一轮结束」，轮询照常开始。
+      try {
+        this.syncEngine.watch(pairId);
+      } catch (err) {
+        log.warn(`[ConfigRepo] watch failed after first sync for ${backendId}:`, err);
+      }
+      this.writeFirstSyncState(backendId, state);
+      this.pendingFirstSyncs.delete(backendId);
+      this.emitSyncEvent({
+        type: 'backend:ready',
+        groupKind: 'config',
+        groupId: this.groupId,
+        backendId,
+        pairId,
+        timestamp: Date.now(),
+        firstSync: state,
+      });
+      return state;
+    })();
+    this.pendingFirstSyncs.set(backendId, run);
+    return run;
+  }
+
+  /**
+   * 等首同步结束（`backendId` 省略时等全部在跑的）；永不 reject。
+   *
+   * 给「加完后马上要读远端内容」的调用方用；不想等就别调，改用事件/状态位。
+   */
+  async waitForBackendsReady(backendId?: string): Promise<BackendFirstSyncState[]> {
+    const runs = backendId
+      ? [this.pendingFirstSyncs.get(backendId)].filter(Boolean) as Promise<BackendFirstSyncState>[]
+      : [...this.pendingFirstSyncs.values()];
+    if (runs.length > 0) return Promise.all(runs);
+    const states = backendId
+      ? [this.backendStates.get(backendId)]
+      : [...this.backendStates.values()];
+    return states
+      .map((st) => st?.firstSync)
+      .filter((st): st is BackendFirstSyncState => Boolean(st));
+  }
+
+  /** 写首同步状态位；后端已被移除时什么也不做（别把刚删的后端又写回来）。 */
+  private writeFirstSyncState(backendId: string, state: BackendFirstSyncState): void {
+    const current = this.backendStates.get(backendId);
+    if (!current) return;
+    this.backendStates.set(backendId, { ...current, firstSync: state });
   }
 
   async removeBackend(id: string): Promise<void> {
@@ -4158,6 +4243,9 @@ export class ConfigRepo implements IConfigRepo {
 
     // 6. Trigger sync on remaining pairs so the remote cleanup lands.
     this.backendStates.delete(id);
+    // 这个后端的首同步任务不用再等了：pair 已经被摘掉，它写状态位也会被
+    // writeFirstSyncState 里的「后端已移除」检查挡住。
+    this.pendingFirstSyncs.delete(id);
     // 删掉的后端不该留在暂停清单里，否则以后同一 id 被重新添加时会被莫名跳过。
     await this.loadPausedBackends();
     if (this.pausedBackendIds.delete(id)) {
@@ -6122,6 +6210,8 @@ class AppDataGroupImpl implements AppDataGroup {
   private pausedBackendIds = new Set<string>();
   private pausedStateLoaded = false;
   private backendStates: Map<string, BackendSyncState> = new Map();
+  /** 在跑的后端首同步（元数据落地），按 backendId 索引；见 `startBackendFirstSync`。 */
+  private pendingFirstSyncs = new Map<string, Promise<BackendFirstSyncState>>();
   private disposed = false;
   /** 同步对事件订阅者，见 `onSyncEvent()`。 */
   private syncEventHandlers = new Set<(event: SyncGroupSyncEvent) => void>();
@@ -7316,6 +7406,10 @@ class AppDataGroupImpl implements AppDataGroup {
   async flush(): Promise<SyncResult[]> {
     // 后台建对可能还没完成：等它结束再同步，否则 flush 跑在 0 个 pair 上。
     await this.whenBackendsReady();
+    // 单个后端在后头跑的首同步占着同一个 pair：先等它收尾，别并发 sync。
+    if (this.pendingFirstSyncs.size > 0) {
+      await Promise.allSettled([...this.pendingFirstSyncs.values()]);
+    }
     // Delete tombstoned files everywhere BEFORE syncing, so a remote copy
     // cannot be seen as "newer" and win.
     await this.runTombstonePass('flush-pre');
@@ -7857,13 +7951,9 @@ class AppDataGroupImpl implements AppDataGroup {
       log.warn(`[AppDataGroup:${this.groupId}] addBackend: failed to write .meta/backends/${id}.json:`, err);
     }
 
-    // Initial sync FIRST, then watch (same pattern as ConfigRepo.addBackend)
-    try {
-      await this.syncEngine.sync(pair.pairId);
-    } catch (err) {
-      log.warn(`[AppDataGroup:${this.groupId}] addBackend: initial sync failed for ${id}:`, err);
-    }
-    this.syncEngine.watch(pair.pairId);
+    // 首轮同步不再阻塞 addBackend：后台跑（先同步、后 watch），结果写进
+    // `backendStates[id].firstSync` 并发一次 `backend:ready`。
+    this.startBackendFirstSync(id, pair.pairId);
 
     // 再回刷引导副本（配置组 `.config/app-data-groups`）。投影字节相同则不写。
     // Use _backends (not listBackends()) so descriptors that failed to connect
@@ -7872,6 +7962,62 @@ class AppDataGroupImpl implements AppDataGroup {
       name: this.name,
       features: this._declaredFeatures,
     });
+  }
+
+  /** 数据组版「后台首同步」；语义与 `ConfigRepo.startBackendFirstSync` 一致。 */
+  startBackendFirstSync(backendId: string, pairId: string): Promise<BackendFirstSyncState> {
+    const startedAt = Date.now();
+    this.writeFirstSyncState(backendId, { state: 'pending', startedAt });
+    const run = (async (): Promise<BackendFirstSyncState> => {
+      let state: BackendFirstSyncState;
+      try {
+        await this.syncEngine.sync(pairId);
+        state = { state: 'done', startedAt, finishedAt: Date.now() };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn(`[AppDataGroup:${this.groupId}] first sync failed for ${backendId}:`, err);
+        state = { state: 'error', startedAt, finishedAt: Date.now(), message };
+      }
+      try {
+        this.syncEngine.watch(pairId);
+      } catch (err) {
+        log.warn(`[AppDataGroup:${this.groupId}] watch failed after first sync for ${backendId}:`, err);
+      }
+      this.writeFirstSyncState(backendId, state);
+      this.pendingFirstSyncs.delete(backendId);
+      this.emitSyncEvent({
+        type: 'backend:ready',
+        groupKind: 'data',
+        groupId: this.groupId,
+        backendId,
+        pairId,
+        timestamp: Date.now(),
+        firstSync: state,
+      });
+      return state;
+    })();
+    this.pendingFirstSyncs.set(backendId, run);
+    return run;
+  }
+
+  /** 等首同步结束（不传 backendId 就等全部在跑的）；永不 reject。 */
+  async waitForBackendsReady(backendId?: string): Promise<BackendFirstSyncState[]> {
+    const runs = backendId
+      ? [this.pendingFirstSyncs.get(backendId)].filter(Boolean) as Promise<BackendFirstSyncState>[]
+      : [...this.pendingFirstSyncs.values()];
+    if (runs.length > 0) return Promise.all(runs);
+    const states = backendId
+      ? [this.backendStates.get(backendId)]
+      : [...this.backendStates.values()];
+    return states
+      .map((st) => st?.firstSync)
+      .filter((st): st is BackendFirstSyncState => Boolean(st));
+  }
+
+  private writeFirstSyncState(backendId: string, state: BackendFirstSyncState): void {
+    const current = this.backendStates.get(backendId);
+    if (!current) return;
+    this.backendStates.set(backendId, { ...current, firstSync: state });
   }
 
   async removeBackend(id: string): Promise<void> {

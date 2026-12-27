@@ -227,6 +227,9 @@ describe('tombstone GC safety', () => {
     const appId = 'tomb-gc-reappear';
     const repo = await createConfigRepo(appId, { nodeId: 'n-reappear' });
     await repo.addBackend('replica-rs', 'DirRemote', { label: 'tomb-gc-reappear' });
+    // 首轮同步现在在后台跑：本用例要手动往副本上造「滞后的陈旧文件」，
+    // 先等它收尾，否则后台的墓碑处理会把这些刚写进去的文件删掉。
+    await repo.waitForBackendsReady!('replica-rs');
     const replica = (repo as any).replicaBackends.get('replica-rs').instance;
     await mkdirp(repo.rootFS, `/${appId}/revive`);
     await repo.rootFS.promises.writeFile(`/${appId}/revive/a.txt`, 'a');

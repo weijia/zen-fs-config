@@ -354,7 +354,9 @@ Each config file has a sidecar version file: `db.json` → `.db.json.version` (v
 |--------|-------------|
 | `getConfig<T>(path)` | Synchronously read app config (from IndexedDB) |
 | `setConfig(path, data)` | Synchronously write app config (async persistence + auto-sync) |
-| `addBackend(id, type, options, desc?)` | Dynamically add a replica backend with auto bi-directional sync |
+| `addBackend(id, type, options, desc?)` | Dynamically add a replica backend. **Returns as soon as the replica is wired up** — the first full sync runs in the background (see "First sync is an event, not a blocking await") |
+| `waitForBackendsReady(backendId?)` | Await the first sync of one backend / all pending ones; never rejects, returns the current `BackendFirstSyncState[]` |
+| `getBackendSyncStates()` | Snapshot of per-backend state, including `firstSync: { state: 'pending' \| 'done' \| 'error', startedAt, finishedAt?, message? }` |
 | `removeBackend(id)` | Remove a replica backend and stop syncing |
 | `getBackends()` | Read backend topology (aggregated from `.meta/backends/*.json`) |
 | `getNodeConfig<T>(nodeId, path)` | Asynchronously read node-local config |
@@ -367,6 +369,43 @@ Each config file has a sidecar version file: `db.json` → `.db.json.version` (v
 | `resolveConflict(id, merged)` | Resolve a conflict with merged content |
 | `fs.promises.*` | Standard fs API, chrooted to `/{appId}/` |
 | `dispose()` | Stop syncing and release resources |
+
+### First sync is an event, not a blocking await
+
+Adding a backend does the cheap, deterministic part synchronously: create the instance, reconcile the backend
+manifest, write the descriptor, bind identity, create the sync pair, subscribe to events. Then it **returns**.
+The first full sync — which on a real repo with thousands of files can take many minutes — keeps running in the
+background, and you learn it finished in two ways:
+
+```ts
+const repo = await connect('onenav');
+const group = await repo.createAppDataGroup('cfg', []);
+
+group.onSyncEvent((event) => {
+  if (event.type === 'backend:ready') {
+    // event.backendId, event.groupKind, event.firstSync { state, startedAt, finishedAt? }
+    console.log(event.firstSync.state, event.firstSync.message ?? 'ok');
+  }
+});
+
+await group.addBackend('remote-1', 'Gitee', { owner, repo, branch, token }); // returns immediately
+group.getBackendSyncStates().get('remote-1')!.firstSync!.state; // 'pending'
+```
+
+The **state snapshot is the source of truth** — `backend:ready` is a one-shot convenience that may fire before
+you subscribe (e.g. a tiny repo finishes during `addBackend`), so late or polling consumers should read
+`getBackendSyncStates()[id].firstSync` instead. If you *do* want the old blocking behaviour, call
+`await waitForBackendsReady(id)`; it never rejects and simply reads the state back when nothing is pending.
+
+Two details worth knowing:
+
+- **A failed first sync still starts watching.** The old implementation let a first-sync error skip `watch()`
+  entirely, which left that backend permanently stale. Now a failure just ends that one round (`state: 'error'`,
+  message included) and the pair goes on polling — later user edits still flow to that backend.
+- **`flush()` waits for in-flight first syncs.** `SyncPair.sync()` returns the previous result when called while
+  already syncing, so overlapping a manual flush with a first sync would hand back `undefined`; `flush()`
+  therefore settles pending first syncs before it runs.
+
 
 ### Backend Registration
 

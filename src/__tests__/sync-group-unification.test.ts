@@ -299,6 +299,10 @@ describe('identity file is never content-synced', () => {
     await repo.rootFS.promises.writeFile('/data/note.txt', 'hello');
 
     await repo.addBackend('cfg-excl', 'UnifyRemote', { label });
+    // addBackend 不再等首轮同步（元数据落地）跑完：要断言内容已到位就显式等它。
+    expect(await repo.waitForBackendsReady!('cfg-excl')).toEqual([
+      expect.objectContaining({ state: 'done' }),
+    ]);
 
     const remote = remotes.get(label)!;
     // 普通内容照常同步

@@ -319,6 +319,7 @@ export type {
   AppDataGroup,
   ConfigSyncGroupDescriptor,
   BackendSyncState,
+  BackendFirstSyncState,
   ConnectOptions,
   ConnectResult,
   ReplicaSetupSummary,
