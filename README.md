@@ -358,6 +358,7 @@ Each config file has a sidecar version file: `db.json` → `.db.json.version` (v
 | `waitForBackendsReady(backendId?)` | Await the first sync of one backend / all pending ones; never rejects, returns the current `BackendFirstSyncState[]` |
 | `getBackendSyncStates()` | Snapshot of per-backend state, including `firstSync: { state: 'pending' \| 'done' \| 'error', startedAt, finishedAt?, message? }` |
 | `removeBackend(id)` | Remove a replica backend and stop syncing |
+| `retryBackend?(id)` | Re-run setup for a backend that has a descriptor but no sync pair (the "⚠ 未建立同步对" state). No-op when a pair already exists; throws when the descriptor is gone or the backend is paused locally (see "Retrying a failed setup") |
 | `getBackends()` | Read backend topology (aggregated from `.meta/backends/*.json`) |
 | `getNodeConfig<T>(nodeId, path)` | Asynchronously read node-local config |
 | `setNodeConfig(nodeId, path, data)` | Write node-local config (local primary; synced to replicas via main pair) |
@@ -405,6 +406,29 @@ Two details worth knowing:
 - **`flush()` waits for in-flight first syncs.** `SyncPair.sync()` returns the previous result when called while
   already syncing, so overlapping a manual flush with a first sync would hand back `undefined`; `flush()`
   therefore settles pending first syncs before it runs.
+
+
+### Retrying a failed setup
+
+Setting up a backend is a one-shot action: create the instance, check ownership, create the pair, first sync, watch.
+If it fails halfway — a Gitee `Failed to fetch` while the network blips is the common case — **no pair is created and
+nothing keeps retrying**. There is no backoff timer: a retry storm against a rate-limiting remote is worse than a
+manual click. The failure *is* recorded, so a UI can show it and offer that click:
+
+```ts
+repo.getBackendSyncStates().get('gitee-1'); // { backendId: 'gitee-1', error: { message: 'Failed to fetch', timestamp } }
+
+await repo.retryBackend!('gitee-1');        // re-runs setup, creates the pair, records errors again on failure
+```
+
+Same method on data groups (`group.retryBackend?(id)`). The guard rails are deliberate:
+
+- **Already paired → no-op.** Retrying a healthy backend never rebuilds or swaps its pair id.
+- **Paused locally → throws.** "Paused on this device" is a user intent; a retry must not silently undo it.
+- **Descriptor missing → throws.** If setup failed *before* the descriptor was written there is no backend on this
+  device to reconnect — that row belongs to another node, and the answer is to add it again (`addBackend`), not retry.
+- **`local-idb` → throws.** The local primary has no pair.
+- **Failure keeps the error in the state snapshot**, so the retry button stays visible with a fresh reason.
 
 
 ### Backend Registration

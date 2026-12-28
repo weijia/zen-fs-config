@@ -926,6 +926,16 @@ export interface SyncGroupHandle {
    * 可选：老版本实现没有这个方法。
    */
   waitForBackendsReady?(id?: string): Promise<BackendFirstSyncState[]>;
+  /**
+   * 重试一次建对：给「描述符在、但同步对没建成」的后端（UI 上的
+   * `⚠ 未建立同步对`，典型原因是当时网络/Gitee 连不上）再跑一次
+   * 「建实例 → 校验归属 → 建对 → 首同步 → watch」。
+   *
+   * 已有同步对时是个空操作（不会重建）；后端已在别处被删掉则 reject。
+   * 建对失败会继续记录到 `getBackendSyncStates()[id].error`，并 reject，
+   * 由调用方决定怎么提示。可选：老版本实现没有该方法。
+   */
+  retryBackend?(id: string): Promise<void>;
   removeBackend(id: string): Promise<void>;
   /**
    * 暂停 / 恢复某个后端在本机的同步。
@@ -1255,6 +1265,15 @@ export interface IConfigRepo {
    * @param id Backend ID to remove
    */
   removeBackend(id: string): Promise<void>;
+
+  /**
+   * 重试一次建对（`⚠ 未建立同步对` 的手动恢复入口）。
+   *
+   * 已有同步对时是空操作；没有 pair 的描述符会重跑
+   * 「建实例 → 校验归属 → 建对 → 首同步 → watch」，失败照常记录到
+   * `getBackendSyncStates()[id].error` 并 reject。可选：老版本实现没有该方法。
+   */
+  retryBackend?(id: string): Promise<void>;
 
   /**
    * Delete a file and record a tombstone for cross-backend sync.

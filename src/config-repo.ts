@@ -4011,7 +4011,63 @@ export class ConfigRepo implements IConfigRepo {
     if (this.pausedBackendIds.delete(id)) {
       await this.savePausedBackends();
     }
-    await this.setupReplica(id, type, options, description);
+    try {
+      await this.setupReplica(id, type, options, description);
+    } catch (err) {
+      // 描述符可能已经落盘（建实例之后的步骤才失败），这时卡片上会有一行没有
+      // 同步对的后端。把原因记进状态位，UI 才能显示「⚠ 未建立同步对 + 原因」，
+      // 也才有地方让人点重试（retryBackend）。
+      this.backendStates.set(id, {
+        backendId: id,
+        error: {
+          message: err instanceof Error ? err.message : String(err),
+          timestamp: Date.now(),
+        },
+      });
+      throw err;
+    }
+  }
+
+  /**
+   * 重试一次建对：`⚠ 未建立同步对` 的手动恢复入口。
+   *
+   * 建对是一次性动作（`setupReplica`），失败后不建 pair、也不进同步循环，
+   * 所以网络恢复后必须有人再推一次——这个 API 就是那一推。
+   * 已有 pair 时是空操作；暂停中的后端不重连（暂停优先于重试）。
+   */
+  async retryBackend(id: string): Promise<void> {
+    this.assertNotDisposed();
+    if (id === LOCAL_IDB_BACKEND_ID) {
+      throw new Error(`不能重试本地主存储（${LOCAL_IDB_BACKEND_ID}）：它没有同步对`);
+    }
+    if (this.replicaBackends.has(id)) {
+      log.log(`[ConfigRepo] retryBackend("${id}"): pair already exists, nothing to do`);
+      return;
+    }
+    await this.loadPausedBackends();
+    if (this.pausedBackendIds.has(id)) {
+      throw new Error(`后端 "${id}" 在本机处于暂停状态：先恢复再重试`);
+    }
+    const desc = this.backendDescriptorCache.find((b) => b.id === id)
+      ?? (await this.readAllBackendDescriptors()).find((b) => b.id === id);
+    if (!desc) {
+      throw new Error(`后端 "${id}" 不存在（描述符已被删除？）`);
+    }
+    log.log(`[ConfigRepo] retryBackend("${id}") (${desc.type}): re-running setupReplica`);
+    try {
+      await this.setupReplica(desc.id, desc.type, desc.options, desc.description);
+    } catch (err) {
+      // 和 addBackend 同一口径：失败也要把原因写回状态位，卡片上的「⚠ 未建立
+      // 同步对」才有新的理由可显示，用户也能接着再点一次重试。
+      this.backendStates.set(id, {
+        backendId: id,
+        error: {
+          message: err instanceof Error ? err.message : String(err),
+          timestamp: Date.now(),
+        },
+      });
+      throw err;
+    }
   }
 
   /**
@@ -7846,14 +7902,114 @@ class AppDataGroupImpl implements AppDataGroup {
     }
   }
 
+  /**
+   * 重试一次建对（`⚠ 未建立同步对` 的手动恢复入口）。
+   *
+   * 与 `runRemoteSetup()` 的单个后端分支同源：建实例 → 读远端 group.json →
+   * 校验归属 → 建对 → 首同步 → watch。已有 pair 时是空操作；暂停中的后端
+   * 不在这里悄悄恢复（暂停是本机意图，优先于重试）。
+   */
+  async retryBackend(id: string): Promise<void> {
+    if (this.disposed) throw new Error('DataSyncGroup has been disposed');
+    await this.whenBackendsReady();
+    if (this.dataBackends.has(id)) {
+      log.log(`[AppDataGroup:${this.groupId}] retryBackend("${id}"): pair already exists, nothing to do`);
+      return;
+    }
+    await this.loadPausedBackends();
+    if (this.pausedBackendIds.has(id)) {
+      throw new Error(`后端 "${id}" 在本机处于暂停状态：先恢复再重试`);
+    }
+    const desc = this._backends.find((b) => b.id === id);
+    if (!desc) throw new Error(`后端 "${id}" 不存在（描述符已被删除？）`);
+    const localSyncable = this.localSyncable;
+    if (!localSyncable) throw new Error(`数据组 "${this.groupId}" 的本地侧尚未就绪`);
+
+    log.log(`[AppDataGroup:${this.groupId}] retryBackend("${id}") (${desc.type}): re-running remote setup`);
+
+    let runtimeOptions: Record<string, unknown> = {};
+    let instance: any;
+    try {
+      runtimeOptions = await this.parent.resolveAppDataBackendOptions(desc);
+      instance = await createBackendWatched(
+        { type: desc.type, options: runtimeOptions },
+        {
+          what: `数据组后端 ${desc.id} 创建实例`,
+          onProgress: (info) => this.recordBackendProgress(desc.id, info),
+        },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.backendStates.set(desc.id, {
+        backendId: desc.id,
+        error: { message, timestamp: Date.now() },
+      });
+      throw err instanceof Error ? err : new Error(message);
+    }
+
+    try {
+      let remote: GroupDescriptor | null = null;
+      let readError: string | undefined;
+      try {
+        remote = await withRequestTimeout(
+          readGroupDescriptorStrict(instance),
+          REMOTE_REQUEST_TIMEOUT_MS,
+          `数据组后端 ${desc.id} 读 group.json`,
+        );
+      } catch (err) {
+        readError = (err as Error)?.message ?? String(err);
+        log.warn(`[AppDataGroup:${this.groupId}] retry: failed to read remote group.json of "${desc.id}":`, err);
+      }
+
+      const owned = await this.checkBackendOwnership(
+        instance, desc.id, remote, readError, desc.accessMode === 'ro',
+      );
+      if (owned === 'conflict') {
+        const info = this.backendConflicts.get(desc.id);
+        throw new Error(
+          info?.canJoinSharedRoot
+            ? `后端 "${desc.id}" 的远端根是共享根，仍需先确认「加入共享根」`
+            : `无法接入后端 "${desc.id}"：${this.skippedBackends.get(desc.id) ?? '远端根属于另一个同步组'}`,
+        );
+      }
+
+      const syncable = backendToSyncableFS(instance, `${desc.type}(${desc.id})`);
+      const pair = this.addDataPair(desc, instance, localSyncable, syncable);
+      this.dataBackends.set(desc.id, { instance, syncable, pairId: pair.pairId, desc });
+      this.backendStates.set(desc.id, {
+        backendId: desc.id,
+        pairId: pair.pairId,
+        ...(desc.credentialMode === 'config'
+          ? { credentialFingerprint: accountFingerprint(desc.type, runtimeOptions) }
+          : {}),
+      });
+      this.trackSyncErrors(desc.id, pair.pairId);
+
+      try {
+        await this.syncEngine.sync(pair.pairId);
+      } catch (err) {
+        log.warn(`[AppDataGroup:${this.groupId}] retry first sync for "${desc.id}" failed:`, err);
+      }
+      if (!this.disposed) this.syncEngine.watch(pair.pairId);
+      log.log(`[AppDataGroup:${this.groupId}] backend ${desc.id} reconnected by retry, pair=${pair.pairId}`);
+    } catch (err) {
+      try { await instance.dispose?.(); } catch { /* best effort */ }
+      const message = err instanceof Error ? err.message : String(err);
+      this.backendStates.set(desc.id, {
+        backendId: desc.id,
+        error: { message, timestamp: Date.now() },
+      });
+      throw err instanceof Error ? err : new Error(message);
+    }
+  }
+
   async addBackend(
     id: string,
     type: string,
     options: Record<string, unknown>,
     description?: string,
     meta?: { accountBackendId?: string; credentialMode?: 'inline' | 'config'; accessMode?: 'rw' | 'ro' },
-  ): Promise<void> {
-    if (this.disposed) throw new Error('DataSyncGroup has been disposed');
+  ): Promise<void> {    if (this.disposed) throw new Error('DataSyncGroup has been disposed');
     // 后台建对可能与 addBackend 竞争：等它先完成，避免同一后端建出两个 pair。
     await this.whenBackendsReady();
     assertValidBackendId(id);
