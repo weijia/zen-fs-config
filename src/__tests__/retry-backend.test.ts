@@ -93,7 +93,7 @@ describe('配置组 retryBackend', () => {
   it('描述符不存在时如实报错，不静默成功', async () => {
     const label = unique('cfg-missing');
     const repo = await createConfigRepo(`fs-retry-${label}`, { nodeId: `n-${label}` });
-    await expect(repo.retryBackend!('no-such-backend')).rejects.toThrow('不存在');
+    await expect(repo.retryBackend!('no-such-backend')).rejects.toThrow('没有描述符');
     await repo.dispose();
   });
 

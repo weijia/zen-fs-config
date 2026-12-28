@@ -4051,7 +4051,9 @@ export class ConfigRepo implements IConfigRepo {
     const desc = this.backendDescriptorCache.find((b) => b.id === id)
       ?? (await this.readAllBackendDescriptors()).find((b) => b.id === id);
     if (!desc) {
-      throw new Error(`后端 "${id}" 不存在（描述符已被删除？）`);
+      throw new Error(
+        `后端 "${id}" 在本机没有描述符（建对在写描述符之前就失败了）：重试没有可接的东西，请重新添加这个后端`,
+      );
     }
     log.log(`[ConfigRepo] retryBackend("${id}") (${desc.type}): re-running setupReplica`);
     try {
@@ -7921,7 +7923,11 @@ class AppDataGroupImpl implements AppDataGroup {
       throw new Error(`后端 "${id}" 在本机处于暂停状态：先恢复再重试`);
     }
     const desc = this._backends.find((b) => b.id === id);
-    if (!desc) throw new Error(`后端 "${id}" 不存在（描述符已被删除？）`);
+    if (!desc) {
+      throw new Error(
+        `后端 "${id}" 在本机没有描述符（建对在写描述符之前就失败了）：重试没有可接的东西，请重新添加这个后端`,
+      );
+    }
     const localSyncable = this.localSyncable;
     if (!localSyncable) throw new Error(`数据组 "${this.groupId}" 的本地侧尚未就绪`);
 
